@@ -503,8 +503,23 @@ describe("a chargeback notice of an order that paid nobody (m-4)", () => {
     await expectPaid(payment);
     expect(await ledger(payment)).toEqual([]);
     expect(monitoring.captureOperationalError.mock.calls).toEqual([[expect.any(Error),
-      { source: "payment_webhook", operation: "dispute_without_commission", provider: "demo", status: eventType, webhookEventId: event.id },
+      { source: "payment_webhook", operation: "dispute_without_commission", provider: "demo", status: eventType, webhookEventId: event.id, paymentTransactionId: payment.id },
       { level: "error", fingerprint: ["payment-dispute-without-commission", "demo"] }]]);
+  });
+
+  it("keeps a notice that comes before the paid one failing, so it is retried onto the commission (recheck R-m3)", async () => {
+    const t = await goodsTenant();
+    const payment = await t.buyGoods();
+    const dispute = PaymentWebhookPayload.parse({ provider: "demo", eventType: "dispute_opened", eventId: `dispute-${randomUUID()}`, disputeCaseId: "synthetic-case", vendorId: payment.vendorId, orderNumber: payment.orderNumber, currency: "TWD" });
+    monitoring.captureOperationalError.mockClear();
+
+    await expect(processPaymentWebhook(dispute)).rejects.toThrow("dispute webhook 找不到對應的佣金或課程分潤 snapshot。");
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: payment.id } })).status).toBe("pending");
+    expect(monitoring.captureOperationalError).not.toHaveBeenCalled();
+
+    await processPaymentWebhook(paidEvent(payment));
+    await processPaymentWebhook(dispute);
+    expect(await ledger(payment)).toEqual([["accrual", 10_000], ["dispute_opened", 0]]);
   });
 
   it("does not alert for an order whose commission takes the dispute", async () => {

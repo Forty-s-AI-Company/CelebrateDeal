@@ -17,7 +17,9 @@ import {
   ATTRIBUTION_TTL_SECONDS,
   attributionCookieFromRequest,
   encodeAttributionCookie,
+  encodeRegistrationEntryCookie,
   liveShareCodeFromRequest,
+  registrationEntryFromRequest,
   resolveReferral,
   resolveTeamFunnelAttribution,
   sourcePageSlugFromRequest,
@@ -113,6 +115,21 @@ describe("team funnel attribution", () => {
     expect(attributionCookieFromRequest(new Request("https://app.example.test/checkout", {
       headers: { cookie: `celebratedeal_attribution=${version}.${forgedPayload}.${signature}` },
     }), now)).toBeNull();
+  });
+
+  it("never takes an attribution cookie for a registration entry, or the other way round (A22-04)", () => {
+    const now = Date.now();
+    const value = { clickId: "click-1", visitorId: "visitor-12345678901234567890", issuedAt: now };
+    const request = (cookie: string) => new Request("https://app.example.test/checkout", { headers: { cookie } });
+    const [attribution, entry] = [encodeAttributionCookie(value), encodeRegistrationEntryCookie(value)];
+    expect(registrationEntryFromRequest(request(`celebratedeal_registration_entry=${entry}`), now)).toEqual(value);
+    expect(attributionCookieFromRequest(request(`celebratedeal_attribution=${attribution}`), now)).toEqual(value);
+    // Under the other name.
+    expect(registrationEntryFromRequest(request(`celebratedeal_registration_entry=${attribution}`), now)).toBeNull();
+    expect(attributionCookieFromRequest(request(`celebratedeal_attribution=${entry}`), now)).toBeNull();
+    // Only the version prefix changed: the signature covers it.
+    expect(registrationEntryFromRequest(request(`celebratedeal_registration_entry=${attribution.replace(/^ta1\./u, "tr1.")}`), now)).toBeNull();
+    expect(attributionCookieFromRequest(request(`celebratedeal_attribution=${entry.replace(/^tr1\./u, "ta1.")}`), now)).toBeNull();
   });
 
   it("attributes B's promotion to B while retaining A's content and webinar ownership", async () => {

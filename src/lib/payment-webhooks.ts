@@ -1260,7 +1260,23 @@ function alertOversoldPayment(provider: string, recording: OversoldRecording) {
 }
 
 /** A chargeback notice of an order with no commission or course split to correct; finance checks it with the provider. */
-function alertDisputeWithoutCommission(payload: PaymentWebhookPayloadInput, webhookEventId: string | undefined) {
+const BOOKED_PAYMENT_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
+
+/**
+ * A chargeback notice that finds no commission or course split. A paid order
+ * may have paid nobody (no promoter, 0 commission, A22-04), and a dispute never
+ * changes the payment, so the notice is closed and finance is alerted. Before
+ * the payment was booked its commission may still come: the notice fails as
+ * before and is retried onto it.
+ */
+function closesDisputeWithoutCommission(transaction: Pick<PaymentTransaction, "status"> | null) {
+  if (!transaction || !BOOKED_PAYMENT_STATUSES.has(transaction.status)) {
+    throw new Error("dispute webhook 找不到對應的佣金或課程分潤 snapshot。");
+  }
+  return true;
+}
+
+function alertDisputeWithoutCommission(payload: PaymentWebhookPayloadInput, paymentTransactionId: string, webhookEventId: string | undefined) {
   try {
     captureOperationalError(new Error("Dispute notice has no commission or course split"), {
       source: "payment_webhook",
@@ -1268,6 +1284,7 @@ function alertDisputeWithoutCommission(payload: PaymentWebhookPayloadInput, webh
       provider: payload.provider,
       status: payload.eventType,
       webhookEventId,
+      paymentTransactionId,
     }, { level: "error", fingerprint: ["payment-dispute-without-commission", payload.provider] });
   } catch {
     // The alert never changes the recorded event or the response.
@@ -1534,9 +1551,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       disputeCaseId: payload.disputeCaseId,
       occurredAt,
     }));
-    // An order may have paid nobody (no promoter, 0 commission, A22-04). A
-    // dispute never changes the payment, so the notice is closed and finance is alerted.
-    disputeWithoutCommission = isDisputeEvent(payload.eventType) && !disputeEntry && courseDisputeEntries.length === 0 && !platformReferralDispute;
+    disputeWithoutCommission = isDisputeEvent(payload.eventType) && !disputeEntry && courseDisputeEntries.length === 0 && !platformReferralDispute
+      && closesDisputeWithoutCommission(currentTransaction);
 
     if (fulfilsPaidOrder) {
 
@@ -1667,7 +1683,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   // Step T: one alert per payment, only for the attempt that first recorded it.
   if (oversoldNewlyRecorded) alertOversoldPayment(payload.provider, oversoldNewlyRecorded);
   alertPlatformPaymentWorkItems(workItems);
-  if (disputeWithoutCommission) alertDisputeWithoutCommission(payload, event?.id);
+  if (disputeWithoutCommission) alertDisputeWithoutCommission(payload, transaction.id, event?.id);
 
   try {
     // Fiscal issuance is deliberately outside the payment transaction. An

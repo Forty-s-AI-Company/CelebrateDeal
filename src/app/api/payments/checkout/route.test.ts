@@ -83,7 +83,7 @@ vi.mock("@/lib/live-interaction", () => ({
 import { POST } from "@/app/api/payments/checkout/route";
 import { createCommerceOrderIdentityHash } from "@/lib/commerce-order-pii";
 import { createCustomCheckoutIdentityHash } from "@/lib/commerce-custom-checkout";
-import { encodeAttributionCookie } from "@/lib/team-funnel-attribution";
+import { encodeAttributionCookie, encodeRegistrationEntryCookie } from "@/lib/team-funnel-attribution";
 import { postPurchaseCreditQuoteHash, PostPurchaseUnavailableError } from "@/lib/post-purchase-credit";
 
 const idempotencyKey = "123e4567-e89b-12d3-a456-426614174000";
@@ -1411,6 +1411,22 @@ describe("checkout form submission attribution", () => {
       expect(metadata).not.toHaveProperty("sourceLiveId");
     }
     expect(commerceOrderMocks.createCommerceOrderForCheckout).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ projectId: "project-1" }));
+  });
+
+  it.each([[true, "project-1"], [false, undefined]])("looks for a newer registration only in the funnel's own sales project (funnel: %s)", async (inFunnel, projectId) => {
+    db.formSubmission.findFirst.mockResolvedValueOnce({ id: "submission-1", liveId: "live-1", live: { projectId: "project-1", quotaPolicy: null },
+      teamAttribution: { vendorId: "vendor-1", teamId: "team-1", promoterMembershipId: "member-a", contentOwnerMembershipId: "member-f", attributedAt: new Date(Date.now() - 60_000) } });
+    if (inFunnel) funnelMocks.resolvePublishedFunnelCheckout.mockResolvedValueOnce(funnelResolution());
+    const visitorId = "visitor-12345678901234567890";
+    const entry = encodeRegistrationEntryCookie({ clickId: "click-newer", visitorId, issuedAt: Date.now() });
+    const response = await POST(checkoutRequest(`${FORM_SUBMISSION_CHAT_SESSION_COOKIE}=${createFormSubmissionChatSessionToken({ submissionId: "submission-1" })}; celebratedeal_visitor=${visitorId}; celebratedeal_registration_entry=${entry}`,
+      inFunnel ? { funnel: { slug: "offer", stepId: "order_form", expectedVersion: 2, expectedProductRevision: 4 }, agreementAccepted: true } : {}));
+    expect(response.status).toBe(200);
+    expect(db.affiliateClick.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "click-newer", vendorId: "vendor-1", ...(projectId ? { live: { is: { projectId } } } : {}) }),
+    }));
+    if (!projectId) expect(db.affiliateClick.findFirst.mock.calls.find(([query]) => query.where.id === "click-newer")?.[0].where).not.toHaveProperty("live");
+    expect(db.paymentTransaction.create.mock.calls[0]?.[0]?.data.metadata).not.toHaveProperty("teamConversionClickId");
   });
 
   it("books a non-Funnel order under the verified live project when the product is linked to it", async () => {

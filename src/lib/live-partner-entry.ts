@@ -15,11 +15,12 @@ import {
   type TeamFunnelAttribution,
 } from "@/lib/team-funnel-attribution";
 import { resolveTeamFunnelLiveShareOfPromoter } from "@/lib/team-funnel-live-sharing";
+import { SERVER_CLOCK_SKEW_MS } from "@/lib/server-clock-skew";
 
 /**
  * Which downline a live-room viewer counts for (A21-09), so that the product
  * button and the commission always name the same person. It follows the order
- * a checkout credits the sale (docs/domain-workflows.md「名單優先於點擊」):
+ * a checkout credits the sale (docs/domain-workflows.md「最後從誰的頁面報名就算誰的業績」):
  *
  * 1. the signed registration cookie: the downline stored with that VERIFIED
  *    registration, or of a newer registration in this browser
@@ -233,16 +234,25 @@ async function registrationLead({ vendorId, cookieHeader, now = new Date() }: Sc
  * somebody else (the same e-mail again, or another Live not verified yet) is
  * told by the click it left in this browser. Null while the lead is still the
  * newest, or names the same downline.
+ *
+ * Its 30 days count from the registration (the cookie's signed `issuedAt`),
+ * not from the click it kept, which may be older. A funnel checkout passes its
+ * sales project: a registration for another project's Live does not count there.
  */
 export async function newerRegistrationEntry(
   { vendorId, cookieHeader, now = new Date() }: Omit<Scope, "liveId">,
   lead: { teamId: string; promoterMembershipId: string; attributedAt: Date },
+  { projectId }: { projectId?: string | null } = {},
 ) {
   const request = new Request("https://viewer.invalid/", { headers: { cookie: cookieHeader ?? "" } });
   const entry = registrationEntryFromRequest(request, now.getTime());
   if (!entry || entry.visitorId !== visitorIdFromRequest(request) || entry.issuedAt <= lead.attributedAt.getTime()) return null;
   const click = await getDb().affiliateClick.findFirst({
-    where: { id: entry.clickId, vendorId, visitorId: entry.visitorId, createdAt: { gte: new Date(now.getTime() - ATTRIBUTION_TTL_SECONDS * 1_000) } },
+    where: {
+      id: entry.clickId, vendorId, visitorId: entry.visitorId,
+      createdAt: { lte: new Date(entry.issuedAt + SERVER_CLOCK_SKEW_MS) },
+      ...(projectId !== undefined ? { live: { is: { projectId } } } : {}),
+    },
     select: { id: true, liveId: true, affiliateId: true, live: { select: { quotaPolicy: true } }, teamAttribution: { select: RECORD_SELECT } },
   });
   const record = click?.teamAttribution;

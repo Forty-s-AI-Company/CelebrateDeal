@@ -1120,7 +1120,7 @@ export async function POST(request: Request) {
   const formSubmissionId = attributedRegistration
     && registrationTeamLeadMatchesCourse(attributedRegistration.teamAttribution, { vendorId: parsed.data.vendorId, coursePolicySnapshot })
     ? attributedRegistration.id : undefined;
-  const newerRegistration = await newerRegistrationForCheckout(request, parsed.data.vendorId, attributedRegistration, coursePolicySnapshot);
+  const newerRegistration = await newerRegistrationForCheckout(request, parsed.data.vendorId, attributedRegistration, coursePolicySnapshot, funnel?.projectId);
   const affiliateAttribution = await attributionAfterRegistration(clickAttribution, newerRegistration ?? leadRegistration(formSubmissionId ? attributedRegistration : null, parsed.data.vendorId));
   // Outside a Funnel the registration's project only books the order (F1): it
   // applies when every product in the order is linked to it, and is resolved in
@@ -1373,16 +1373,19 @@ function leadRegistration(registration: Awaited<ReturnType<typeof verifiedLiveRe
 /**
  * A22-04: a registration made in this browser after the verified one, through
  * another downline. A course of another instructor keeps the verified lead:
- * such a click could not split it (registrationTeamLeadMatchesCourse).
+ * such a click could not split it (registrationTeamLeadMatchesCourse). In a
+ * funnel only a registration of the funnel's own sales project counts, as for
+ * the verified one (registrationMatchesProject).
  */
 async function newerRegistrationForCheckout(
   request: Request,
   vendorId: string,
   registration: Awaited<ReturnType<typeof verifiedLiveRegistrationFromRequest>>,
   coursePolicySnapshot: ReturnType<typeof coursePolicySnapshotFromProduct>,
+  funnelProjectId: string | undefined,
 ): Promise<(CheckoutRegistration & { clickId: string }) | null> {
   const lead = leadRegistration(registration, vendorId);
-  const newer = lead ? await newerRegistrationEntry({ vendorId, cookieHeader: request.headers.get("cookie") }, lead) : null;
+  const newer = lead ? await newerRegistrationEntry({ vendorId, cookieHeader: request.headers.get("cookie") }, lead, { projectId: funnelProjectId }) : null;
   if (!newer || !registrationTeamLeadMatchesCourse(newer.record, { vendorId, coursePolicySnapshot })) return null;
   return { ...newer.record, quotaPolicy: newer.quotaPolicy, clickId: newer.clickId, affiliateId: newer.affiliateId };
 }
