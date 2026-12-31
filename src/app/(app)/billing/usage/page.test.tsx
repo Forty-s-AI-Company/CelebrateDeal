@@ -190,7 +190,8 @@ describe("/billing/usage route", () => {
     { used: 10_000, included: 10_000, shown: "10,000 / 10,000 封", note: "行銷信已暫停，下個月恢復", paused: true },
     // Transactional mail goes on over the limit; it costs nothing extra, so no overage is shown.
     { used: 10_050, included: 10_000, shown: "10,050 / 10,000 封", note: "行銷信已暫停，下個月恢復", paused: true },
-    { used: 8_120, included: 0, shown: "8,120 / 0 封", note: "未設定上限", paused: false },
+    // Review NIT-3: no limit is not a limit of 0.
+    { used: 8_120, included: 0, shown: "8,120 封（不限）", note: "8,120 封（不限）", paused: false },
   ])("shows this vendor's e-mails of the month next to the other quotas: $used of $included (A22-02)", async ({ used, included, shown, note, paused }) => {
     mocks.findUnique.mockResolvedValueOnce({
       streamMinutesUsed: 1, streamMinutesLimit: 100, storageMinutesUsed: 0, storageMinutesLimit: 100, creditsUsed: 0, creditsLimit: 100, billingPlan: null,
@@ -205,6 +206,7 @@ describe("/billing/usage route", () => {
     expect(card).toContain(shown);
     expect(card).toContain(note);
     expect(card).not.toContain("已超額");
+    expect(card).not.toContain("/ 0 封");
     expect(html.includes("行銷信已暫停")).toBe(paused);
     for (const [args] of mocks.emailDeliveryCount.mock.calls) expect(args.where.vendorId).toBe(currentVendor.id);
   });

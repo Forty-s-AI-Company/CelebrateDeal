@@ -1296,7 +1296,7 @@ describe("email delivery outbox", () => {
     expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: expect.objectContaining({ status: "sending", trigger: timeBound }) }));
     // WO-B10, A22-02: fresh due mail first, then the backlog of the daily and monthly limits, both of this pass's triggers.
     expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), expect.objectContaining({ OR: expect.any(Array) })] } }));
-    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(3, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), { OR: [{ lastErrorCode: { startsWith: "daily_limit_deferred" } }, { lastErrorCode: { startsWith: "monthly_limit_deferred" } }] }] } }));
+    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(3, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), { OR: [{ lastErrorCode: { startsWith: "daily_limit_deferred" } }, { lastErrorCode: { startsWith: "monthly_limit_deferred" } }, { lastErrorCode: { startsWith: "monthly_limit_resumed" } }] }] } }));
     expect(mocks.db.emailDelivery.findMany).toHaveBeenCalledTimes(3);
     expect(mocks.sendTransactionalEmail).not.toHaveBeenCalled();
   });

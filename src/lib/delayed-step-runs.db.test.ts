@@ -769,6 +769,53 @@ describe("worker", () => {
     expect(results).toContainEqual({ runId: firstRun.id, status: "waiting_previous" });
   });
 
+  it("waits until the next check of the limit when the earlier step e-mail is held, not 5 minutes (A22-02 review MAJOR-1)", async () => {
+    const { t, run } = await enrolled([{ delayMinutes: 60 }, { delayMinutes: 120 }]);
+    await expect(processDueDelayedStepRuns({ now: at(HOUR + 60_000), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "queued" }]);
+    const [held] = await deliveriesOf(t.vendor.id);
+    const nextCheck = at(DAY);
+    await db.emailDelivery.update({ where: { id: held!.id }, data: { nextAttemptAt: nextCheck, lastErrorCode: `monthly_limit_deferred:${at(HOUR).getTime()}` } });
+    await expect(processDueDelayedStepRuns({ now: at(2 * HOUR + 60_000), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "waiting_previous" }]);
+    expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: 60, nextRunAt: nextCheck, claimedAt: null, attemptCount: 0 })]);
+    // An earlier e-mail only waiting for the round keeps the short wait.
+    await db.emailDelivery.update({ where: { id: held!.id }, data: { nextAttemptAt: at(2 * HOUR), lastErrorCode: null } });
+    await db.delayedStepRun.update({ where: { id: run.id }, data: { nextRunAt: at(2 * HOUR) } });
+    await expect(processDueDelayedStepRuns({ now: at(2 * HOUR + 60_000), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "waiting_previous" }]);
+    expect((await runsOf(t.vendor.id))[0]!.nextRunAt).toEqual(new Date(at(2 * HOUR + 60_000).getTime() + DELAYED_STEP_TEMPLATE_RETRY_MS));
+  });
+
+  it("gives a vendor at its monthly e-mail limit no share of the round, so another vendor gets all of it (A22-02 review MAJOR-1)", async () => {
+    const now = at(HOUR + 60_000);
+    const full = await tenant();
+    const plan = await db.billingPlan.create({ data: { name: `A22-02 ${randomUUID().slice(0, 8)}`, code: `a22-02-${randomUUID().slice(0, 12)}`, includedEmails: 1 } });
+    try {
+      await db.vendorSubscription.create({ data: { vendorId: full.vendor.id, planId: plan.id, startedAt: new Date("2026-11-01T00:00:00.000Z") } });
+      const usedId = `email_a22_02_${randomUUID().replaceAll("-", "")}`;
+      await db.emailDelivery.create({
+        data: {
+          id: usedId, vendorId: full.vendor.id, sourceTemplateId: "a22-02", trigger: "registration_confirmed", payloadEncryptedEnvelope: "synthetic",
+          recipientHash: "a22-02", recipientMaskedEmail: "a***@example.test", idempotencyKey: usedId, status: "sent", sentAt: at(-30 * 60_000),
+        },
+      });
+      await sequence(full, [{ delayMinutes: 60 }]);
+      for (let person = 0; person < 6; person += 1) await enroll(full, (await submission(full)).id);
+      const other = await tenant();
+      await sequence(other, [{ delayMinutes: 60 }]);
+      for (let person = 0; person < 3; person += 1) await enroll(other, (await submission(other)).id);
+      const before = await runsOf(full.vendor.id);
+
+      const results = await processDueDelayedStepRuns({ now, budget: { emails: 3 }, random: () => 0 });
+      expect(await deliveriesOf(other.vendor.id)).toHaveLength(3);
+      expect(await deliveriesOf(full.vendor.id)).toHaveLength(0);
+      // Its runs were not claimed: no attempt used, nothing moved.
+      expect(results.filter((result) => before.some((row) => row.id === result.runId))).toEqual([]);
+      expect(await runsOf(full.vendor.id)).toEqual(before);
+    } finally {
+      await db.vendor.deleteMany({ where: { id: full.vendor.id } });
+      await db.billingPlan.delete({ where: { id: plan.id } });
+    }
+  });
+
   it("supersedes a step e-mail still unsent six hours after it was created (MAJOR 2)", async () => {
     const { t } = await enrolled([{ delayMinutes: 60 }]);
     await processDueDelayedStepRuns({ now: at(HOUR + 60_000), vendorId: t.vendor.id });

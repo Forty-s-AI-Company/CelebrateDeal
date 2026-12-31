@@ -15,7 +15,12 @@ import { createLiveViewerUrl } from "@/lib/live-public-url";
 import { isFixedSessionLive } from "@/lib/live-fixed-sessions";
 import { hasOnlySupportedMessageTemplateVariables, renderMessageTemplate } from "@/lib/message-template";
 import { isTransactionalEmailConfigured } from "@/lib/email";
-import { EMAIL_DAILY_LIMIT_DEFERRED_CODE, EMAIL_MONTHLY_LIMIT_DEFERRED_CODE } from "@/lib/email-delivery-limits";
+import {
+  EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+  EMAIL_MONTHLY_LIMIT_DEFERRED_CODE,
+  isLimitDeferredCode,
+  vendorsAtMonthlyEmailLimit,
+} from "@/lib/email-delivery-limits";
 import { captureOperationalError } from "@/lib/monitoring";
 import { PAYMENT_PAID_RUN_ORDER_SELECT, paymentPaidRunOrderCounts } from "@/lib/payment-paid-run-order";
 import { isFeatureEnabled } from "@/lib/vendor-feature-toggles";
@@ -851,13 +856,13 @@ async function processClaimedRun(db: Database, lease: Lease, now: Date): Promise
         idempotencyKey: { startsWith: `sequence-email/${run.id}/` },
         status: { in: ["queued", "failed", "sending"] },
       },
-      select: { id: true },
+      select: { id: true, nextAttemptAt: true, lastErrorCode: true },
     });
     if (previousPending) {
       return outcomeOf(lease, await commitWithDefinition(db, lease, sequence, async (tx) => {
         const waiting = await tx.delayedStepRun.updateMany({
           where: leaseWhere(lease),
-          data: { nextRunAt: new Date(now.getTime() + DELAYED_STEP_TEMPLATE_RETRY_MS), claimedAt: null, attemptCount: 0 },
+          data: { nextRunAt: previousStepWaitUntil(previousPending, now), claimedAt: null, attemptCount: 0 },
         });
         if (waiting.count !== 1) throw new LeaseLostError();
       }), "waiting_previous");
@@ -960,6 +965,17 @@ async function processClaimedRun(db: Database, lease: Lease, now: Date): Promise
     await tx.emailDelivery.createMany({ data: [delivery], skipDuplicates: true });
   });
   return outcomeOf(lease, committed, outcome);
+}
+
+/**
+ * When a step waiting for the run's earlier unsent e-mail is looked at again:
+ * roughly the next round, or, while a limit holds that e-mail, when the limit
+ * looks at it again (A22-02 review MAJOR-1), so the run is not claimed every
+ * round for nothing.
+ */
+export function previousStepWaitUntil(previous: { nextAttemptAt: Date | null; lastErrorCode: string | null }, now: Date) {
+  const retry = new Date(now.getTime() + DELAYED_STEP_TEMPLATE_RETRY_MS);
+  return isLimitDeferredCode(previous.lastErrorCode) && previous.nextAttemptAt && previous.nextAttemptAt > retry ? previous.nextAttemptAt : retry;
 }
 
 export type DelayedStepBudget = {
@@ -1263,7 +1279,12 @@ async function runFairPasses(round: WorkerRound, dueWhere: Prisma.DelayedStepRun
     orderBy: { vendorId: "asc" },
     take: DELAYED_STEP_VENDORS_PER_ROUND,
   });
-  let vendors = rotate(vendorRows.map((row) => row.vendorId), now, random);
+  // A22-02 review MAJOR-1: a vendor that used its whole monthly e-mail limit
+  // gets no share: its step e-mails would only be held, and the round's
+  // capacity goes to the other vendors. Its runs wait unclaimed (a step more
+  // than 24 hours late is skipped as usual).
+  const atLimit = await vendorsAtMonthlyEmailLimit(db, vendorRows.map((row) => row.vendorId), now);
+  let vendors = rotate(vendorRows.map((row) => row.vendorId).filter((vendorId) => !atLimit.has(vendorId)), now, random);
   let emails = 0;
   for (let pass = 0; pass < DELAYED_STEP_VENDOR_PASSES && vendors.length > 0; pass += 1) {
     // Vendors that used their whole share may have more due runs for the next pass.

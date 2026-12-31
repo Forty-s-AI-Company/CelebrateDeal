@@ -7,6 +7,7 @@ import { EMAIL_DELIVERY_QUERY_MAX_LENGTH } from "@/lib/email-delivery-operations
 import { formatDateTime } from "@/lib/format";
 import {
   isLimitDeferredCode,
+  isMonthlyLimitResumedCode,
   limitReleasedCode,
   loadEmailDailyUsage,
   parseLimitReleasedCode,
@@ -263,8 +264,9 @@ export function canManuallyRequeueEmailDelivery(status: string, lastErrorCode: s
   // WO-B10 review R-m2: mail the daily limit deferred already has its send
   // time; requeueing it would either be deferred again or, measured from its
   // creation, be replaced as too old. The log shows when it will go out.
-  // The same goes for mail the monthly limit holds (A22-02).
-  if (isLimitDeferredCode(lastErrorCode)) return false;
+  // The same goes for mail the monthly limit holds, or let go and that now
+  // waits its turn (A22-02).
+  if (isLimitDeferredCode(lastErrorCode) || isMonthlyLimitResumedCode(lastErrorCode)) return false;
   if (status === "failed") return true;
   if (status !== "exhausted") return false;
   // provider_rejected can represent either a permanent 4xx or a transient

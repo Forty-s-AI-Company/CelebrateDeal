@@ -36,6 +36,11 @@ import {
   nextMonthlyLimitCheck,
   parseLimitReleasedCode,
   utcMonthWindow,
+  isMonthlyLimitHeldCode,
+  isMonthlyLimitResumedCode,
+  monthlyLimitResumedCode,
+  vendorMonthlyEmailLimit,
+  vendorsAtMonthlyEmailLimit,
   parseDailyLimitReleasedCode,
   underlyingDeliveryErrorCode,
   loadEmailDailyUsage,
@@ -279,13 +284,57 @@ describe("monthly e-mail limit of the plan (A22-02)", () => {
     await expect(round.limit(database, "vendor-a")).resolves.toBe(10_000);
     expect(findFirst).toHaveBeenCalledExactlyOnceWith({
       where: { vendorId: "vendor-a", status: "active" },
-      orderBy: { startedAt: "desc" },
+      orderBy: [{ startedAt: "desc" }, { createdAt: "desc" }],
       select: { plan: { select: { includedEmails: true } } },
     });
   });
 
-  it("reports no limit for a vendor without an active plan", async () => {
-    const database = { emailDelivery: { count: vi.fn().mockResolvedValue(6) }, vendorSubscription: { findFirst: vi.fn().mockResolvedValue(null) } } as never;
+  it("reports no limit for a vendor that never had a plan, and the last plan's for one whose plan stopped (review MINOR-3)", async () => {
+    const findFirst = vi.fn().mockResolvedValue(null);
+    const database = { emailDelivery: { count: vi.fn().mockResolvedValue(6) }, vendorSubscription: { findFirst } } as never;
     await expect(loadEmailMonthlyUsage(database, "vendor-a", now)).resolves.toEqual({ used: 12, limit: 0 });
+    expect(findFirst.mock.calls.map(([args]) => args.where)).toEqual([
+      { vendorId: "vendor-a", status: "active" },
+      { vendorId: "vendor-a", status: { in: ["ended", "payment_refunded"] } },
+    ]);
+    findFirst.mockReset().mockResolvedValueOnce(null).mockResolvedValueOnce({ plan: { includedEmails: 10_000 } });
+    await expect(vendorMonthlyEmailLimit(database, "vendor-a")).resolves.toBe(10_000);
+  });
+
+  it("finds the vendors of a delayed-step round that used their whole month, in two reads (review MAJOR-1)", async () => {
+    const findMany = vi.fn().mockResolvedValue([
+      { vendorId: "lapsed", status: "ended", plan: { includedEmails: 5 } },
+      { vendorId: "full", status: "ended", plan: { includedEmails: 1 } },
+      { vendorId: "full", status: "active", plan: { includedEmails: 3 } },
+      { vendorId: "room", status: "active", plan: { includedEmails: 10 } },
+      { vendorId: "unlimited", status: "active", plan: { includedEmails: 0 } },
+    ]);
+    const groupBy = vi.fn().mockResolvedValue([
+      { vendorId: "full", _count: { _all: 3 } },
+      { vendorId: "lapsed", _count: { _all: 5 } },
+      { vendorId: "room", _count: { _all: 9 } },
+    ]);
+    const database = { vendorSubscription: { findMany }, emailDelivery: { groupBy } } as never;
+    await expect(vendorsAtMonthlyEmailLimit(database, ["full", "lapsed", "room", "unlimited", "none"], now)).resolves.toEqual(new Set(["full", "lapsed"]));
+    expect(findMany.mock.calls[0]![0].where).toEqual({ vendorId: { in: ["full", "lapsed", "room", "unlimited", "none"] }, status: { in: ["active", "ended", "payment_refunded"] } });
+    // Only vendors with a limit are counted, in this UTC month.
+    expect(groupBy.mock.calls[0]![0].where).toMatchObject({ vendorId: { in: ["full", "room", "lapsed"] } });
+    expect(groupBy.mock.calls[0]![0].where.OR[0].sentAt).toEqual({ gte: new Date("2026-03-01T00:00:00.000Z"), lt: new Date("2026-04-01T00:00:00.000Z") });
+    await expect(vendorsAtMonthlyEmailLimit(database, [], now)).resolves.toEqual(new Set());
+    expect(findMany).toHaveBeenCalledOnce();
+  });
+
+  it("tells mail the monthly limit still holds from mail it released", () => {
+    for (const code of [held, `${held}:network`, `daily_limit_deferred:${held}`]) expect(isMonthlyLimitHeldCode(code), code).toBe(true);
+    for (const code of [null, "daily_limit_deferred", "daily_limit_deferred:network", `monthly_limit_released:1:${since.getTime()}`, `daily_limit_deferred:monthly_limit_released:1:${since.getTime()}`, `monthly_limit_resumed:${since.getTime()}`, `daily_limit_deferred:monthly_limit_resumed:${since.getTime()}`, "monthly_limit_expired"]) {
+      expect(isMonthlyLimitHeldCode(code), String(code)).toBe(false);
+    }
+    // Let go but not claimed: not waiting for the limit, released at its claim, still counted from the first hold.
+    const resumed = monthlyLimitResumedCode(`${held}:network`, since);
+    expect(resumed).toBe(`monthly_limit_resumed:${since.getTime()}:network`);
+    expect([isMonthlyLimitResumedCode(resumed), isLimitDeferredCode(resumed), monthlyLimitHeldSince(resumed), underlyingDeliveryErrorCode(resumed)]).toEqual([true, false, since, "network"]);
+    expect(parseLimitReleasedCode(resumed)).toBeNull();
+    expect(limitReleaseAtClaim(resumed, now, now)).toEqual({ releasedAt: now, heldSince: since });
+    expect(monthlyLimitDeferredCode(resumed, now)).toBe(`${held}:network`);
   });
 });

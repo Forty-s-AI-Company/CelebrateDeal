@@ -319,6 +319,8 @@ describe("monthly e-mail limit of the vendor's plan (A22-02)", () => {
     const audit = await getDb().auditLog.findMany({ where: { vendorId: vendor.id, action: "email_delivery_expired_monthly_limit" } });
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({ targetId: old[0], after: { rows: 2, limit: 0 } });
+    // Without a limit nothing was counted (review NIT-4).
+    expect(audit[0]!.after).not.toHaveProperty("usedThisMonth");
   });
 
   it("keeps the release and the first hold through a failed send, and both limits apply together", async () => {
@@ -391,6 +393,12 @@ describe("monthly e-mail limit of the vendor's plan (A22-02)", () => {
       `monthly_limit_released:${since + 5}:${since}:stale_delivery_lease`,
       `daily_limit_deferred:monthly_limit_deferred:${since}:network`,
       `daily_limit_deferred:monthly_limit_released:${since + 5}:${since}:network`,
+      `monthly_limit_resumed:${since}`,
+      `monthly_limit_resumed:${since}:network`,
+      `daily_limit_deferred:monthly_limit_resumed:${since}:network`,
+      // Review NIT-1: a damaged time longer than 15 digits is not a hold time, in SQL as in TypeScript, and never fails the cast.
+      "monthly_limit_deferred:12345678901234567",
+      "monthly_limit_released:12345678901234567:1:network",
     ];
     const [first, ...rest] = await queue(vendor, "sequence_email", previous.length + 1);
     for (const [index, id] of rest.entries()) await getDb().emailDelivery.update({ where: { id }, data: { lastErrorCode: previous[index]! } });
@@ -398,20 +406,76 @@ describe("monthly e-mail limit of the vendor's plan (A22-02)", () => {
     expect((await rowsOf(rest)).map((row) => row.lastErrorCode)).toEqual(previous.map((code) => monthlyLimitDeferredCode(code, now)));
   });
 
-  it("does not limit a vendor whose newest active plan has no limit, or who has no plan", async () => {
+  it("does not limit a vendor whose newest active plan has no limit, or who never had a plan (review MINOR-3)", async () => {
     at("2026-03-10T03:00:00.000Z");
     const unlimited = await createVendor(null);
     await subscribe(unlimited, 1, { startedAt: new Date("2026-01-01T00:00:00.000Z") });
     await subscribe(unlimited, 0, { startedAt: new Date("2026-02-01T00:00:00.000Z") });
-    const withoutPlan = await createVendor(null);
-    await subscribe(withoutPlan, 1, { status: "ended" });
-    await subscribe(withoutPlan, 1, { status: "pending_payment" });
-    for (const vendor of [unlimited, withoutPlan]) {
+    // Never had a plan: checkouts that were never paid do not count.
+    const neverPlan = await createVendor(null);
+    await subscribe(neverPlan, 1, { status: "pending_payment" });
+    await subscribe(neverPlan, 1, { status: "payment_failed" });
+    await subscribe(neverPlan, 1, { status: "payment_superseded" });
+    for (const vendor of [unlimited, neverPlan]) {
       await expect(vendorMonthlyEmailLimit(getDb(), vendor.id)).resolves.toBe(0);
       await alreadySent(vendor, 3);
       const [id] = await queue(vendor, "sequence_email", 1);
       expect(await dispatchEmailDelivery(id!)).toEqual({ status: "sent" });
       await expect(loadEmailMonthlyUsage(getDb(), vendor.id)).resolves.toEqual({ used: 4, limit: 0 });
     }
+  });
+
+  it("keeps the last plan's limit for a vendor whose plan ended, was refunded or whose renewal failed (review MINOR-3)", async () => {
+    at("2026-03-10T03:00:00.000Z");
+    const ended = await createVendor(null);
+    await subscribe(ended, 2, { status: "ended", startedAt: new Date("2026-01-01T00:00:00.000Z") });
+    await subscribe(ended, 1, { status: "ended", startedAt: new Date("2026-02-01T00:00:00.000Z") });
+    await subscribe(ended, 0, { status: "payment_failed", startedAt: new Date("2026-03-01T00:00:00.000Z") });
+    const refunded = await createVendor(null);
+    await subscribe(refunded, 1, { status: "payment_refunded" });
+    for (const vendor of [ended, refunded]) {
+      await expect(vendorMonthlyEmailLimit(getDb(), vendor.id)).resolves.toBe(1);
+      await alreadySent(vendor, 1);
+      const [id] = await queue(vendor, "sequence_email", 1);
+      expect(await dispatchEmailDelivery(id!)).toEqual({ status: "deferred_monthly_limit" });
+      await expect(loadEmailMonthlyUsage(getDb(), vendor.id)).resolves.toEqual({ used: 1, limit: 1 });
+    }
+    // An active plan decides again.
+    await subscribe(refunded, 5, { startedAt: new Date("2026-03-09T00:00:00.000Z") });
+    await expect(vendorMonthlyEmailLimit(getDb(), refunded.id)).resolves.toBe(5);
+  });
+
+  it("counts the 7 days only while the limit really holds: the backlog is released at the first check with room (review MINOR-1)", async () => {
+    at("2026-03-25T12:00:00.000Z");
+    const heldSince = ms("2026-03-25T12:00:00.000Z");
+    const vendor = await createVendor(2);
+    await alreadySent(vendor, 2);
+    const ids = await queue(vendor, "sequence_email", 4);
+    await getDb().emailDelivery.update({ where: { id: ids[3]! }, data: { status: "failed", attemptCount: 1, lastErrorCode: "network" } });
+    expect(await dispatchEmailDelivery(ids[0]!)).toEqual({ status: "deferred_monthly_limit" });
+
+    // April: room again. The first check sends one and lets the rest of the backlog go.
+    vi.setSystemTime(new Date("2026-04-01T00:30:00.000Z"));
+    expect(await dispatchEmailDelivery(ids[0]!)).toEqual({ status: "sent" });
+    expect((await rowsOf(ids.slice(1))).map((row) => [row.status, row.lastErrorCode])).toEqual([
+      ["queued", `monthly_limit_resumed:${heldSince}`],
+      ["queued", `monthly_limit_resumed:${heldSince}`],
+      ["failed", `monthly_limit_resumed:${heldSince}:network`],
+    ]);
+    // It goes out by itself: no manual requeue while it waits its turn.
+    const search = await loadEmailDeliverySearchResult(vendor.id, { query: ids[3]!, status: "ALL", trigger: "ALL", page: 1 });
+    expect(search.items[0]).toMatchObject({ id: ids[3], canRetry: false });
+    // Released mail waits to be sent, so the delayed-step worker counts it.
+    expect(await countPendingSequenceEmails(getDb(), vendor.id, new Date())).toBe(3);
+
+    // More than 7 days after the first hold and 36 hours after it was let go: still sent,
+    // neither the 7 days nor the 6-hour rule count the time it waited its turn.
+    vi.setSystemTime(new Date("2026-04-02T13:00:00.000Z"));
+    expect(await dispatchEmailDelivery(ids[1]!)).toEqual({ status: "sent" });
+    expect(sequenceSnapshot.check.mock.calls.at(-1)![0]).toMatchObject({ id: ids[1], createdAt: new Date("2026-04-02T13:00:00.000Z") });
+    // The month is full again: a let-go e-mail the limit would hold once more, first held more
+    // than 7 days ago, ends at once, with the rest of the backlog that old.
+    expect(await dispatchEmailDelivery(ids[2]!)).toEqual({ status: "expired_monthly_limit" });
+    expect(await statusesOf(ids)).toEqual(["sent", "sent", "suppressed", "suppressed"]);
   });
 });

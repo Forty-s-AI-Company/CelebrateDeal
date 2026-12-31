@@ -4,14 +4,32 @@ import { requireVendorFinance } from "@/lib/auth";
 import { statusLabel } from "@/lib/status-labels";
 import { calculateStreamUsageMinutes, monthRange } from "@/lib/billing";
 import { getDb } from "@/lib/db";
-import { loadEmailMonthlyUsage } from "@/lib/email-delivery-limits";
+import { CURRENT_PLAN_ORDER, loadEmailMonthlyUsage } from "@/lib/email-delivery-limits";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 import { streamQuotaNotification } from "@/lib/stream-quota";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 
-function UsageBar({ label, used, limit, unit, reachedText }: { label: string; used: number; limit: number; unit: string; reachedText?: string }) {
+function UsageBar({ label, used, limit, unit, reachedText, unlimitedLabel }: {
+  label: string;
+  used: number;
+  limit: number;
+  unit: string;
+  reachedText?: string;
+  /** Shown instead of "X / 0" and the bar when 0 means no limit (A22-02 review NIT-3). */
+  unlimitedLabel?: string;
+}) {
   const hasLimit = limit > 0;
+  if (!hasLimit && unlimitedLabel) {
+    return (
+      <div className="grid gap-2">
+        <div className="flex items-center justify-between text-sm">
+          <span className="font-semibold text-slate-700">{label}</span>
+          <span className="text-slate-500">{used.toLocaleString()} {unit}{unlimitedLabel}</span>
+        </div>
+      </div>
+    );
+  }
   const overage = hasLimit ? Math.max(0, used - limit) : 0;
   const percent = hasLimit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
   return (
@@ -148,7 +166,8 @@ export default async function BillingUsagePage() {
       where: { vendorId: vendor.id, monthKey },
       _sum: { watchSeconds: true },
     }),
-    getDb().vendorSubscription.findFirst({ where: { vendorId: vendor.id, status: "active" }, include: { plan: true } }),
+    // Review NIT-2: the same plan as the e-mail limit when two are briefly active.
+    getDb().vendorSubscription.findFirst({ where: { vendorId: vendor.id, status: "active" }, include: { plan: true }, orderBy: CURRENT_PLAN_ORDER }),
     getDb().paymentTransaction.findMany({
       where: {
         vendorId: vendor.id,
@@ -271,7 +290,7 @@ export default async function BillingUsagePage() {
           </Card>
           <Card><UsageBar label="儲存分鐘" used={storageMinutesUsed} limit={limit.storageMinutesLimit} unit="分鐘" /></Card>
           <Card><UsageBar label="點數" used={limit.creditsUsed} limit={limit.creditsLimit} unit="點" /></Card>
-          <Card><UsageBar label="本月寄信" used={emailUsage.used} limit={emailUsage.limit} unit="封" reachedText="行銷信已暫停，下個月恢復" /></Card>
+          <Card><UsageBar label="本月寄信" used={emailUsage.used} limit={emailUsage.limit} unit="封" reachedText="行銷信已暫停，下個月恢復" unlimitedLabel="（不限）" /></Card>
         </div>
       ) : null}
       {limit && limit.streamMinutesLimit > 0 && streamMinutesUsed >= limit.streamMinutesLimit ? (

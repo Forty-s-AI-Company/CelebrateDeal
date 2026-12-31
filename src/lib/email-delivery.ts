@@ -83,15 +83,17 @@ import {
   EMAIL_MONTHLY_LIMIT_EXPIRED_CODE,
   EMAIL_MONTHLY_LIMIT_EXPIRED_STATUS,
   EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS,
+  EMAIL_MONTHLY_LIMIT_RESUMED_CODE,
   EMAIL_DELIVERY_DISPATCH_ROUTE_BUDGET_MS,
   emailDailyLimitPolicy,
   emailDeliveryBatchLimit,
-  isLimitDeferredCode,
-  LIMIT_DEFERRED_CODE_WHERE,
+  isMonthlyLimitHeldCode,
+  LIMIT_BACKLOG_CODE_WHERE,
   type LimitRelease,
   limitReleaseAtClaim,
   limitReleasedCode,
   monthlyLimitDeferredCode,
+  monthlyLimitResumedCode,
   monthlyLimitHeldSince,
   MonthlyEmailUsageRound,
   nextMonthlyLimitCheck,
@@ -2113,9 +2115,13 @@ async function claimWithinLimits(
       return { outcome: "skipped_daily" as const, rows: 1 + backlog.count, used, limit, resumeAt: null };
     }
     const resumeAt = taipeiDayWindow(now).end;
+    // Review MINOR-1: past the monthly check, mail it held is released, also when the daily limit defers it now.
+    const previousCode = release?.heldSince && isMonthlyLimitHeldCode(candidate.lastErrorCode)
+      ? monthlyLimitResumedCode(candidate.lastErrorCode, release.heldSince)
+      : candidate.lastErrorCode;
     const deferred = await tx.emailDelivery.updateMany({
       where: sameVersion,
-      data: { nextAttemptAt: resumeAt, lastErrorCode: dailyLimitDeferredCode(candidate.lastErrorCode) },
+      data: { nextAttemptAt: resumeAt, lastErrorCode: dailyLimitDeferredCode(previousCode) },
     });
     if (deferred.count !== 1) return "claimed_elsewhere" as const;
     const backlog = await tx.$executeRaw`
@@ -2169,7 +2175,11 @@ function sameVersionWhere(candidate: DeliveryClaimCandidate) {
  * - Held for more than EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS: it ends as
  *   `suppressed`, also when there is room again, with every other due e-mail
  *   of the vendor that waited as long. One that was already released (a retry
- *   after a failure) only ends when the limit would hold it once more.
+ *   after a failure, or the rest of a backlog) only ends when the limit would
+ *   hold it once more.
+ * - Review MINOR-1: the first check that finds room releases the vendor's
+ *   whole due held backlog (releaseMonthlyBacklog), so its 7 days count only
+ *   the time the limit really held it, not the time it then waits its turn.
  */
 async function holdForMonthlyLimit(
   tx: Prisma.TransactionClient,
@@ -2179,10 +2189,14 @@ async function holdForMonthlyLimit(
 ): Promise<"claimed_elsewhere" | LimitHold | null> {
   const full = usage.limit > 0 && usage.used >= usage.limit;
   const heldSince = monthlyLimitHeldSince(candidate.lastErrorCode);
+  const held = isMonthlyLimitHeldCode(candidate.lastErrorCode);
   const expired = heldSince !== null
     && now.getTime() - heldSince.getTime() > EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS
-    && (full || isLimitDeferredCode(candidate.lastErrorCode));
-  if (!full && !expired) return null;
+    && (full || held);
+  if (!full && !expired) {
+    if (held) await releaseMonthlyBacklog(tx, candidate, now);
+    return null;
+  }
   const resumeAt = nextMonthlyLimitCheck(now);
   const updated = await tx.emailDelivery.updateMany({
     where: sameVersionWhere(candidate),
@@ -2191,7 +2205,7 @@ async function holdForMonthlyLimit(
       : { nextAttemptAt: resumeAt, lastErrorCode: monthlyLimitDeferredCode(candidate.lastErrorCode, now) },
   });
   if (updated.count !== 1) return "claimed_elsewhere";
-  const expiredOthers = await expireMonthlyBacklog(tx, candidate.vendorId, now, full);
+  const expiredOthers = full ? await expireMonthlyBacklog(tx, candidate.vendorId, now, true) : await releaseMonthlyBacklog(tx, candidate, now);
   const deferredOthers = full ? await deferMonthlyBacklog(tx, candidate.vendorId, now, resumeAt) : 0;
   return expired
     ? { outcome: "expired_monthly", rows: 1 + expiredOthers, ...usage, resumeAt: null }
@@ -2214,16 +2228,21 @@ function dueMarketingBacklog(vendorId: string, now: Date, extra: Prisma.Sql = Pr
     )`;
 }
 
-/** monthlyLimitHeldSince in SQL (epoch ms as text, or NULL). */
-const HELD_SINCE_SQL = Prisma.sql`substring("lastErrorCode" from '^(?:daily_limit_deferred:)?monthly_limit_(?:deferred|released:[0-9]+):([0-9]+)')`;
+/**
+ * monthlyLimitHeldSince in SQL (epoch ms as text, or NULL). Times have at most
+ * 15 digits, as in the TypeScript patterns, so `::bigint` never overflows on a
+ * damaged value (review NIT-1).
+ */
+const HELD_SINCE_SQL = Prisma.sql`substring("lastErrorCode" from '^(?:daily_limit_deferred:)?monthly_limit_(?:deferred|resumed|released:[0-9]{1,15}):([0-9]{1,15})(?::|$)')`;
 /** underlyingDeliveryErrorCode in SQL. */
-const FAILURE_CODE_SQL = Prisma.sql`NULLIF(regexp_replace("lastErrorCode", '^(?:daily_limit_deferred(?::|$))?(?:(?:daily_limit_released:[0-9]+|monthly_limit_deferred:[0-9]+|monthly_limit_released:[0-9]+:[0-9]+)(?::|$))?', ''), '')`;
+const FAILURE_CODE_SQL = Prisma.sql`NULLIF(regexp_replace("lastErrorCode", '^(?:daily_limit_deferred(?::|$))?(?:(?:daily_limit_released:[0-9]{1,15}|monthly_limit_(?:deferred|resumed):[0-9]{1,15}|monthly_limit_released:[0-9]{1,15}:[0-9]{1,15})(?::|$))?', ''), '')`;
+/** isMonthlyLimitHeldCode in SQL. */
+const HELD_SQL = Prisma.sql`"lastErrorCode" ~ '^(?:daily_limit_deferred:)?monthly_limit_deferred:[0-9]{1,15}(?::|$)'`;
 
+/** `full`: every one held for too long; otherwise only those still held (not released). */
 function expireMonthlyBacklog(tx: Prisma.TransactionClient, vendorId: string, now: Date, full: boolean) {
   const cutoff = BigInt(now.getTime() - EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS);
-  const waiting = full
-    ? Prisma.empty
-    : Prisma.sql`AND (starts_with("lastErrorCode", ${EMAIL_DAILY_LIMIT_DEFERRED_CODE}::text) OR starts_with("lastErrorCode", ${EMAIL_MONTHLY_LIMIT_DEFERRED_CODE}::text))`;
+  const waiting = full ? Prisma.empty : Prisma.sql`AND ${HELD_SQL}`;
   return tx.$executeRaw`
     UPDATE "EmailDelivery"
     SET "status" = 'suppressed',
@@ -2232,6 +2251,26 @@ function expireMonthlyBacklog(tx: Prisma.TransactionClient, vendorId: string, no
         "lastErrorCode" = ${EMAIL_MONTHLY_LIMIT_EXPIRED_CODE}::text,
         "updatedAt" = ${utcTimestamp(now)}
     WHERE ${dueMarketingBacklog(vendorId, now, Prisma.sql`AND ${HELD_SINCE_SQL}::bigint < ${cutoff}::bigint ${waiting}`)}`;
+}
+
+/**
+ * Review MINOR-1: with room again, the vendor's due held backlog (except the
+ * row being claimed, which its claim releases) ends if it was held for too
+ * long and is marked monthlyLimitResumedCode otherwise, keeping its first hold
+ * and last failure; each row is released when it is claimed, so the 6-hour
+ * rule never counts the time it waits its turn.
+ * Returns the rows that ended.
+ */
+async function releaseMonthlyBacklog(tx: Prisma.TransactionClient, candidate: DeliveryClaimCandidate, now: Date) {
+  const expired = await expireMonthlyBacklog(tx, candidate.vendorId, now, false);
+  await tx.$executeRaw`
+    UPDATE "EmailDelivery"
+    SET "lastErrorCode" = ${`${EMAIL_MONTHLY_LIMIT_RESUMED_CODE}:`}::text
+          || ${HELD_SINCE_SQL}
+          || COALESCE(':' || ${FAILURE_CODE_SQL}, ''),
+        "updatedAt" = ${utcTimestamp(now)}
+    WHERE ${dueMarketingBacklog(candidate.vendorId, now, Prisma.sql`AND ${HELD_SQL} AND "id" <> ${candidate.id}`)}`;
+  return expired;
 }
 
 function deferMonthlyBacklog(tx: Prisma.TransactionClient, vendorId: string, now: Date, resumeAt: Date) {
@@ -2314,7 +2353,8 @@ async function claimForDispatch(
     targetId: candidate.id,
     after: {
       rows: claim.rows,
-      ...(claim.outcome.endsWith("_monthly") ? { usedThisMonth: claim.used } : { usedToday: claim.used }),
+      // Review NIT-4: without a monthly limit nothing was counted.
+      ...(!claim.outcome.endsWith("_monthly") ? { usedToday: claim.used } : claim.limit > 0 ? { usedThisMonth: claim.used } : {}),
       limit: claim.limit,
       ...(claim.resumeAt ? { resumeAt: claim.resumeAt.toISOString() } : {}),
       ...(previousErrorCode ? { previousErrorCode } : {}),
@@ -2529,15 +2569,16 @@ const DISPATCH_MAX_PAGES = 10;
 export const EMAIL_DISPATCH_ERROR_STATUS = "dispatch_error" as const;
 
 const LIMIT_HOLD_STATUSES: ReadonlySet<string> = new Set(Object.values(LIMIT_HOLDS).map((hold) => hold.status));
-const NOT_DEFERRED_BY_LIMIT: Prisma.EmailDeliveryWhereInput = {
-  OR: [{ lastErrorCode: null }, { NOT: LIMIT_DEFERRED_CODE_WHERE }],
+const NOT_LIMIT_BACKLOG: Prisma.EmailDeliveryWhereInput = {
+  OR: [{ lastErrorCode: null }, { NOT: LIMIT_BACKLOG_CODE_WHERE }],
 };
 
 /**
  * One page of due rows. Mail a limit held back comes after fresh mail, so a
  * backlog released at midnight never queues ahead of the new day's reminders
- * and confirmations (review M1). The rows of one hold come due together, so
- * they go out in the order they were created.
+ * and confirmations (review M1); mail the monthly limit let go and that waits
+ * its turn (monthlyLimitResumedCode) stays in that backlog. The rows of one hold come due
+ * together, so they go out in the order they were created.
  */
 async function dueDeliveryPage(
   db: ReturnType<typeof getDb>,
@@ -2546,14 +2587,14 @@ async function dueDeliveryPage(
   take: number,
 ) {
   const fresh = await db.emailDelivery.findMany({
-    where: { AND: [dueDeliveryWhere(now, trigger), NOT_DEFERRED_BY_LIMIT] },
+    where: { AND: [dueDeliveryWhere(now, trigger), NOT_LIMIT_BACKLOG] },
     orderBy: { nextAttemptAt: "asc" },
     take,
     select: { id: true },
   });
   if (fresh.length >= take) return fresh;
   const backlog = await db.emailDelivery.findMany({
-    where: { AND: [dueDeliveryWhere(now, trigger), LIMIT_DEFERRED_CODE_WHERE] },
+    where: { AND: [dueDeliveryWhere(now, trigger), LIMIT_BACKLOG_CODE_WHERE] },
     orderBy: [{ nextAttemptAt: "asc" }, { createdAt: "asc" }],
     take: take - fresh.length,
     select: { id: true },

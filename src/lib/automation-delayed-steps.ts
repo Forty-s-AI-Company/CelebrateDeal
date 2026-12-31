@@ -30,6 +30,7 @@ import {
   withVoucherLineNotification,
 } from "@/lib/automation-line-push-policy";
 import { reportCancelledRuleLockWait } from "@/lib/automation-rule-lock";
+import { AUTOMATION_STEP_EMAIL_TRIGGER } from "@/lib/automation-email-trigger";
 import { revealCommerceOrderPii } from "@/lib/commerce-order-pii";
 import { automationCustomerKeyHash } from "@/lib/customer-key-hash";
 import { getDb } from "@/lib/db";
@@ -44,6 +45,7 @@ import {
   DELAYED_STEP_STALE_AFTER_MS,
   LeaseLostError,
   leaseWhere,
+  previousStepWaitUntil,
   processDueDelayedStepRuns,
   reportDelayedStepFailure,
   sequenceRuntimeProblem,
@@ -386,6 +388,45 @@ async function settleRun(
   }
 }
 
+/** A queued, failed or sending e-mail of an earlier step of this run (never the step's own, which a retry resumes). */
+async function unsentEarlierStepEmail(db: Database, vendorId: string, ruleId: string, runId: string, stepId: string) {
+  const ownEventId = automationStepEventId(runId, stepId);
+  const logs = await db.automationExecutionLog.findMany({
+    where: { vendorId, ruleId, eventId: { startsWith: automationStepEventId(runId, ""), not: ownEventId } },
+    select: { id: true },
+  });
+  if (logs.length === 0) return null;
+  return db.emailDelivery.findFirst({
+    where: {
+      vendorId,
+      trigger: AUTOMATION_STEP_EMAIL_TRIGGER,
+      status: { in: ["queued", "failed", "sending"] },
+      // automationStepEmailIdempotencyKey(log.id, n) for any n.
+      OR: logs.map((log) => ({ idempotencyKey: { startsWith: `automation-step-email/${log.id}/` } })),
+    },
+    select: { nextAttemptAt: true, lastErrorCode: true },
+  });
+}
+
+/** Keeps the cursor and waits, without using an attempt; the rule is read FOR SHARE like settleRun does. */
+async function waitForEarlierStepEmail(db: Database, lease: Lease, ruleId: string, nextRunAt: Date): Promise<DelayedStepResult> {
+  try {
+    await db.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "AutomationRule" WHERE "id" = ${ruleId} AND "vendorId" = ${lease.vendorId} FOR SHARE
+      `;
+      if (locked.length === 0) throw new RuleGoneError();
+      const waiting = await tx.delayedStepRun.updateMany({ where: leaseWhere(lease), data: { nextRunAt, claimedAt: null, attemptCount: 0 } });
+      if (waiting.count !== 1) throw new LeaseLostError();
+    });
+    return { runId: lease.id, status: "waiting_previous" };
+  } catch (error) {
+    if (error instanceof LeaseLostError) return { runId: lease.id, status: "claimed_elsewhere" };
+    if (error instanceof RuleGoneError) return cancelLeasedRun(db, lease, "definition_deleted");
+    throw error;
+  }
+}
+
 /** Gives the lease back without using an attempt; the run stays due for a later round. */
 async function releaseLease(db: Database, lease: Lease, status: "rescheduled" | "waiting_capacity"): Promise<DelayedStepResult> {
   const released = await db.delayedStepRun.updateMany({
@@ -493,6 +534,14 @@ export async function processClaimedAutomationRun(
   const plannedEmails = await plannedAutomationStepEmailCount(db, {
     vendorId: lease.vendorId, ruleId: rule.id, runId: run.id, stepId: step.id, condition: step.condition, actions: step.actions,
   });
+  // A22-02 review MINOR-2: like a sequence, a step that mails waits while an
+  // earlier step e-mail of this run is unsent (for example held by the
+  // monthly limit), so held mail never goes out in a burst. Steps without an
+  // e-mail do not wait.
+  if (plannedEmails > 0) {
+    const previous = await unsentEarlierStepEmail(db, lease.vendorId, rule.id, run.id, step.id);
+    if (previous) return waitForEarlierStepEmail(db, lease, rule.id, previousStepWaitUntil(previous, now));
+  }
   if (plannedEmails > emailRoom) return releaseLease(db, lease, "waiting_capacity");
 
   const event = stepEvent(lease.vendorId, rule.trigger, automationStepEventId(run.id, step.id), run.subjectKeyHash, subject);
