@@ -1659,6 +1659,6 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 不動：`Invoice`、`Settlement`、`PaymentTransaction`、`VendorSubscription`。未付款的舊價格結帳保留原金額，商家再選同一方案時先確認新價格。
 - 不變量：`prisma/seed.ts` 的四個方案與這個 migration 的結果必須相同；`beta-growth` 的額度等於 `growth`（`GROWTH_PLAN_QUOTA`）。
 - 重跑結果相同：第二次沒有符合條件的列。鎖：先取 `BillingPlan` 的 ACCESS EXCLUSIVE（數列）到 COMMIT，再鎖要改的 `VendorUsageLimit` 列（每商家最多一列）。
-- 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算。
+- 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算；改價前已開、還沒付款的帳單金額不變，但重新產生月結會改成新價，要維持舊價就直接鎖定月結。部署前後的檢查 SQL 在 `docs/launch/production-cutover-runbook.md` S6。
 - 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式不會恢復舊價格。
 - 驗證：`src/lib/billing-plan-prices-migration.db.test.ts`。

@@ -147,8 +147,60 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
   1. 在 24 小時內再跑一次 S2 的備份 workflow。記下 `backup_run_id`（超過 24 小時為 `BACKUP_RUN_TOO_OLD`）。
   2. 先確認 staging 已套用同一批 migration（`staging-migrate.yml` 的 `status` 回「up to date」）。
   3. `mode=status`、`backup_run_id=<id>`（只讀，不用填確認字串）。輸出應只列出預期的 pending migration（Production 是 07-24 起的舊狀態，pending 會很多，含 `20261020090000_enable_rls_all_tables`、`20261021110100_payment_order_number_unique`、`20261021140200`／`140300`、`20261025120000_user_email_verified_at`，以及之後所有 migration）。
-  4. `mode=deploy`，同一個 `backup_run_id`，`confirm` 輸入確認字串（見 `docs/runbooks/production-deploy-rollback.md` 2.1）。腳本依序驗證 URL 與專案 ref → 驗證備份 run → `migrate status` → 歷史乾淨才 `migrate deploy`；連線固定 `lock_timeout=5s`、`statement_timeout=60s`、`sslmode=require`。
+  4. 先做完下面「方案改價的部署前後檢查」的部署前部分。`mode=deploy`，同一個 `backup_run_id`，`confirm` 輸入確認字串（見 `docs/runbooks/production-deploy-rollback.md` 2.1）。腳本依序驗證 URL 與專案 ref → 驗證備份 run → `migrate status` → 歷史乾淨才 `migrate deploy`；連線固定 `lock_timeout=5s`、`statement_timeout=60s`、`sslmode=require`。
   5. `mode=status`。輸出應為 `Database schema is up to date!`。
+- **方案改價的部署前後檢查（A22-01，`20261229100000_billing_plan_prices_and_emails`）**：這支 migration 會改價格與額度，並把商家的舊額度上限同步成新額度。四段都是唯讀 SQL，用唯讀連線執行，只記筆數與代碼。
+
+  部署前（步驟 4 之前）：
+
+  ```sql
+  -- (1) 使用中的方案與影片儲存量
+  SELECT p."code", s."vendorId", COALESCE(sum(v."estimatedMinutes"), 0) AS storage_minutes
+  FROM "VendorSubscription" s
+  JOIN "BillingPlan" p ON p."id" = s."planId"
+  LEFT JOIN "Video" v ON v."vendorId" = s."vendorId"
+  WHERE s."status" = 'active' AND p."code" IN ('starter', 'growth', 'team-pro', 'beta-growth')
+  GROUP BY p."code", s."vendorId" ORDER BY p."code", s."vendorId";
+
+  -- (2) 本月觀看已超過新上限的商家
+  SELECT u."vendorId", p."code", c."watchSeconds" / 60 AS used_minutes, u."streamMinutesLimit"
+  FROM "VendorUsageLimit" u
+  JOIN "BillingPlan" p ON p."id" = u."billingPlanId"
+  JOIN "StreamUsageMonthlyCounter" c ON c."vendorId" = u."vendorId"
+   AND c."monthKey" = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM')
+  WHERE (p."code" IN ('growth', 'beta-growth') AND c."watchSeconds" > 60000 * 60)
+     OR (p."code" = 'team-pro' AND c."watchSeconds" > 140000 * 60);
+
+  -- (3) 還沒付款的月費帳單
+  SELECT i."vendorId", i."monthKey", i."status", i."totalCents", s."lockedAt"
+  FROM "Invoice" i
+  LEFT JOIN "Settlement" s ON s."vendorId" = i."vendorId" AND s."monthKey" = i."monthKey"
+  WHERE i."invoiceType" = 'monthly' AND i."status" IN ('issued', 'overdue');
+  ```
+
+  - (1) 是 0 列：沒有使用中的方案，(2) 不用查。有付費商家：**停下**，先由 owner 決定生效時間。還沒產生的月結整個月都用新價格與新額度；`team-pro` 儲存超過 6,000 分鐘的，當月會多出超量費。
+  - (2) 有列：這些商家的直播會在 migration 套用後立刻停播，而且不會出現額度警示。先通知，或先人工調高上限（人工值不會被改掉），並避開直播時段。Production 第一次切換時還沒有 `StreamUsageMonthlyCounter` 表，出現 `relation ... does not exist` 是正常的，略過這段。
+  - (3) 有列且 `lockedAt` 是空的：帳單金額不會變，但月結管理頁會列為「和最新計算不同」。要維持舊價就直接鎖定月結；按「產生月結」會把帳單改成新價。
+
+  步驟 4 之後、S7 部署完成之前，**不要在 `/admin/vendor-features` 套用封測方案**：舊程式會建立舊額度（90,000 分鐘、寄信不限）的方案列，新程式之後會一直沿用。
+
+  步驟 5 之後查一次，S7 部署完成後再查一次：
+
+  ```sql
+  -- (4) 方案的價格、額度與三項已取消的費用
+  SELECT "code", "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes", "includedEmails",
+         "paymentServiceFeeCents", "transactionFeeRateBps", "affiliateManagementFeeCents"
+  FROM "BillingPlan" WHERE "code" IN ('starter', 'growth', 'team-pro', 'beta-growth') ORDER BY "code";
+  ```
+
+  | code | 月費（分） | 觀看 | 儲存 | 寄信 | 三項費用 |
+  |---|---|---|---|---|---|
+  | `beta-growth` | 0 | 60000 | 3000 | 30000 | 0 |
+  | `growth` | 798000 | 60000 | 3000 | 30000 | 0 |
+  | `starter` | 298000 | 18000 | 1200 | 10000 | 0 |
+  | `team-pro` | 1780000 | 140000 | 6000 | 60000 | 0 |
+
+  `starter`、`growth`、`team-pro` 少任何一列，或數字不同：**停下，不要進 S7／S11**。這支 migration 只更新、不建立方案，缺的列要用上表的值另寫經審查的 forward migration（`production-database-runbook.md` §6.2）。沒有 `beta-growth` 是正常的，第一次套用封測方案時才會建立。
 - **時段**：低流量；部署前用 `pg_stat_activity` 確認沒有長交易（guards runbook §1.2）。Production 目前不服務流量，風險低，但仍照做。
 - **驗收證據**：第三次 `status` 的 run ID；Supabase SQL editor 唯讀查詢 `select count(*) from pg_tables where schemaname='public' and not rowsecurity` = 0；`BillingPlan` 三個方案存在（見 S0 G-0.5；Production 沒有 seed 路徑，缺的話要走經 PR 審查的 forward migration 或 owner 授權的受控 SQL，見 `production-database-runbook.md` §6.2）。
 - **回滾**：

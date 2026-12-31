@@ -221,7 +221,7 @@ describe("A9-a finance step-up with real sessions (PostgreSQL)", () => {
       const card = `&vendor=${tenantB.vendor.id}#vendor-plan-${tenantB.vendor.id}`;
       expect((await settle(applyBetaPlanAction(form({ vendorId: tenantB.vendor.id })))).error).toBe(`redirect:/admin/vendor-features?plan=applied${card}`);
       expect((await settle(applyBetaPlanAction(form({ vendorId: tenantB.vendor.id })))).error).toBe(`redirect:/admin/vendor-features?plan=already_applied${card}`);
-      expect((await snapshot(tenantB)).usageLimit).toMatchObject({ streamMinutesLimit: 90_000 });
+      expect((await snapshot(tenantB)).usageLimit).toMatchObject({ streamMinutesLimit: 60_000 });
       expect((await snapshot(tenantA)).subscriptions).toEqual([]);
       expect((await settle(endBetaPlanAction(form({ vendorId: tenantB.vendor.id, reason: " " })))).error).toBe("redirect:/admin/vendor-features?planError=reason_required");
       expect((await settle(endBetaPlanAction(form({ vendorId: tenantA.vendor.id, reason: "合成" })))).error).toMatch(/planError=not_applied/u);
