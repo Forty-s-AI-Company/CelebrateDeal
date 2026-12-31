@@ -1,6 +1,7 @@
 import { Prisma, type BillingPlan, type PrismaClient } from "@prisma/client";
 import { auditSnapshot } from "@/lib/audit";
 import { BETA_PLAN, BETA_PLAN_CODE, BETA_PLAN_END_REASON_MAX_LENGTH } from "@/lib/beta-plan";
+import { cancelScheduledPlan, readVendorPlanState } from "@/lib/scheduled-plan-change";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 
 /**
@@ -107,6 +108,8 @@ export async function applyBetaPlan(
 
     const plan = await findOrCreateBetaPlan(tx);
     if (!isUsableBetaPlan(plan)) return { status: "plan_invalid", vendorId };
+    // A plan scheduled for next month needs a paid plan to replace (A22-03); it never ends this one.
+    await cancelScheduledPlan(tx, { state: await readVendorPlanState(tx, vendorId), reason: "beta_plan_applied", at: now, actor: { id: input.actorUserId, label: "platform_admin", ipAddress: input.ipAddress, userAgent: input.userAgent } });
 
     const subscription = await tx.vendorSubscription.create({
       data: { vendorId, planId: plan.id, status: "active", startedAt: now, ...FIRST_SUBSCRIPTION_DEFAULTS },

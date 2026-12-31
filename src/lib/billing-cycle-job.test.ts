@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   monthRange: vi.fn(),
   generateSettlementForVendor: vi.fn(),
   subscriptionFindMany: vi.fn(),
+  applyDuePlanChanges: vi.fn(),
   vendorIdsWithSettlementMoney: vi.fn(),
   invoiceUpdateMany: vi.fn(),
 }));
@@ -29,6 +30,7 @@ vi.mock("@/lib/billing-cycle", () => ({
   BillingCycleError: mocks.BillingCycleError,
   generateSettlementForVendor: mocks.generateSettlementForVendor,
 }));
+vi.mock("@/lib/scheduled-plan-change", () => ({ applyDuePlanChanges: mocks.applyDuePlanChanges }));
 vi.mock("@/lib/settlement-money", () => ({ vendorIdsWithSettlementMoney: mocks.vendorIdsWithSettlementMoney }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({

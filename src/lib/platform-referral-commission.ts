@@ -447,15 +447,14 @@ async function laterPaymentReferral(
   };
 }
 
-/** The commission of a plan purchase after the first one: on the whole amount paid, for the month it was paid in. */
+/** The commission of a plan purchase after the first one: on the whole amount paid, for the month it paid for. */
 async function planPurchaseCommission(
   db: PlatformReferralAccrualDb,
   referral: NonNullable<Awaited<ReturnType<typeof laterPaymentReferral>>>,
-  payment: { vendorId: string; subscriptionId: string; paymentTransactionId: string; grossAmountCents: number; currency: string; occurredAt: Date },
+  payment: { vendorId: string; subscriptionId: string; paymentTransactionId: string; grossAmountCents: number; currency: string; occurredAt: Date; serviceMonthKey: string },
 ): Promise<CommissionIdentity> {
   const { firstPayment } = referral;
   const commissionRateBpsSnapshot = await commissionRateBps(db, referral);
-  const paidMonthKey = monthKey(payment.occurredAt);
   return {
     ownerUserId: firstPayment.ownerUserId,
     vendorId: payment.vendorId,
@@ -469,8 +468,8 @@ async function planPurchaseCommission(
     paidAmountCents: payment.grossAmountCents,
     commissionAmountCents: commissionAmountCents(payment.grossAmountCents, commissionRateBpsSnapshot),
     currency: requiredText(payment.currency, "currency").toUpperCase(),
-    monthKey: paidMonthKey,
-    serviceMonthKey: paidMonthKey,
+    monthKey: monthKey(payment.occurredAt),
+    serviceMonthKey: payment.serviceMonthKey,
   };
 }
 
@@ -499,6 +498,8 @@ export async function accruePlatformReferralPlanChangeCommission(
     currency: string;
     occurredAt: Date;
     hasRefundedOrder: boolean;
+    /** The month the payment paid for: the one the plan started in. Default: the month it was paid in. */
+    serviceMonthKey?: string;
   },
 ) {
   if (input.hasRefundedOrder || input.grossAmountCents <= 0) return null;
@@ -513,10 +514,11 @@ export async function accruePlatformReferralPlanChangeCommission(
     return existing;
   }
 
-  const referral = await laterPaymentReferral(db, { ...input, serviceMonthKey: monthKey(input.occurredAt) });
+  const serviceMonthKey = input.serviceMonthKey ?? monthKey(input.occurredAt);
+  const referral = await laterPaymentReferral(db, { ...input, serviceMonthKey });
   if (!referral) return null;
 
-  const data = await planPurchaseCommission(db, referral, input);
+  const data = await planPurchaseCommission(db, referral, { ...input, serviceMonthKey });
   if (data.commissionAmountCents === 0) return null;
 
   return createCommissionWithAccrual(db, data, input);
@@ -683,7 +685,7 @@ async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, revers
     });
     if (!referral) continue;
 
-    const data = await planPurchaseCommission(db, referral, { ...payment, vendorId, subscriptionId: subscription.id, paymentTransactionId: payment.id });
+    const data = await planPurchaseCommission(db, referral, { ...payment, vendorId, subscriptionId: subscription.id, paymentTransactionId: payment.id, serviceMonthKey });
     const refundedCents = refundedShareCents(data, payment.refundedAmountCents);
     if (data.commissionAmountCents - refundedCents <= 0) continue;
     const event = { providerName: payment.providerName, eventIdentity: `remaining:${payment.id}`, occurredAt: payment.occurredAt };

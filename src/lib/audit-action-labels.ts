@@ -61,6 +61,10 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   update_vendor_beta_feature_grants: "調整商家封測模組",
   apply_beta_plan: "套用封測方案",
   end_beta_plan: "結束封測方案",
+  schedule_plan_change: "預約下個月更換方案",
+  cancel_scheduled_plan_change: "取消預約的方案更換",
+  apply_scheduled_plan_change: "預約的方案開始生效",
+  scheduled_plan_change_unavailable: "預約的方案已下架，未更換",
   // 付款、退款與對帳
   refund_payment_transaction: "建立退款",
   reconcile_payuni_refund: "退款對帳",

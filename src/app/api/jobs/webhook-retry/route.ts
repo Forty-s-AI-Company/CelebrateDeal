@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import { requireCronSecret, requireJobSecret, unauthorizedJson } from "@/lib/api-security";
 import { releaseExpiredInventoryReservations } from "@/lib/inventory-reservations";
+import { getDb } from "@/lib/db";
 import { captureOperationalError } from "@/lib/monitoring";
 import { paymentPaidCatchupDeadline, runPaymentPaidAutomationCatchup, type PaymentPaidCatchupSummary } from "@/lib/payment-paid-automation-catchup";
+import { applyDuePlanChanges, type DuePlanChangesSummary } from "@/lib/scheduled-plan-change";
 import { processDueWebhookRetries, reportInventoryHoldBacklogAlert, WEBHOOK_RETRY_DEADLINE_MS } from "@/lib/webhook-retry";
 
 // One run releases expired reservations (each row with the 5-attempt
@@ -47,7 +49,7 @@ type MaintenanceStep = "inventory_cleanup" | "webhook_retry";
  */
 type CatchupOutcome = PaymentPaidCatchupSummary | { skipped: true } | { failed: true };
 
-function reportMaintenanceFailure(error: unknown, operation: MaintenanceStep | "payment_paid_catchup") {
+function reportMaintenanceFailure(error: unknown, operation: MaintenanceStep | "payment_paid_catchup" | "plan_changes") {
   // Observability must never turn a recoverable maintenance failure into a
   // second failure that prevents the other job from being attempted.
   try {
@@ -92,6 +94,21 @@ async function runCatchupWithinBudget(routeStartedAt: number): Promise<CatchupOu
   }
 }
 
+/**
+ * A22-03: cheaper plans whose month has begun, counts only. Here because this
+ * job always runs, every few minutes; the billing job is daily and opt-in. A
+ * failure is not a webhook failure: the next run, or whatever needs the plan
+ * first, starts it at the same instant.
+ */
+async function startDuePlans(): Promise<DuePlanChangesSummary | { failed: true }> {
+  try {
+    return await applyDuePlanChanges(getDb());
+  } catch (error) {
+    reportMaintenanceFailure(error, "plan_changes");
+    return { failed: true };
+  }
+}
+
 async function processWebhookRetryMaintenance() {
   const routeStartedAt = Date.now();
   let inventory: Awaited<ReturnType<typeof releaseExpiredInventoryReservations>> | null = null;
@@ -123,7 +140,9 @@ async function processWebhookRetryMaintenance() {
     reportMaintenanceFailure(error, "webhook_retry");
   }
 
-  // Last, so neither step above waits for it. The summary holds counts only.
+  const planChanges = await startDuePlans();
+
+  // Last, so none of the steps above waits for it. The summary holds counts only.
   const paymentPaidCatchup = await runCatchupWithinBudget(routeStartedAt);
 
   if (failures.length > 0) {
@@ -135,6 +154,7 @@ async function processWebhookRetryMaintenance() {
       ...attentionCounts(results),
       results: safeRetryResults(results),
       paymentPaidCatchup,
+      planChanges,
       failures,
     }, { status: 503 });
   }
@@ -147,6 +167,7 @@ async function processWebhookRetryMaintenance() {
     ...attentionCounts(results),
     results,
     paymentPaidCatchup,
+    planChanges,
   });
 }
 

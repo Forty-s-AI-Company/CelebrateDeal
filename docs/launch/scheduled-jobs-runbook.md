@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | `/api/jobs/email-deliveries` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`／GET＋`CRON_SECRET` | 交易信、開播提醒、直播後追蹤、學員通知、LINE 物化與派送、報名重試草稿清理 |
 | `/api/cron/line-notifications` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`（新增）／GET＋`CRON_SECRET` | 與上一列重疊，但能在 email 流程中途失敗時獨立推進 LINE outbox；有 claim lease，不會重送 |
-| `/api/jobs/webhook-retry` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`／GET＋`CRON_SECRET`（新增） | 先釋放過期庫存保留，再重試失敗的付款 webhook（金流路徑），最後補跑 `after()` 沒跑完的 `payment_paid` 自動化（Q-10，每輪最多 20 筆；見 `docs/domain-workflows.md`「付款完成」） |
+| `/api/jobs/webhook-retry` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`／GET＋`CRON_SECRET`（新增） | 先釋放過期庫存保留，再重試失敗的付款 webhook（金流路徑），接著讓「下個月才換」的較便宜方案到期生效（A22-03），最後補跑 `after()` 沒跑完的 `payment_paid` 自動化（Q-10，每輪最多 20 筆；見 `docs/domain-workflows.md`「付款完成」） |
 | `/api/jobs/payment-reconcile` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`／GET＋`CRON_SECRET` | A-2 05：PayUni 付款通知遺失時主動查詢並補單。掃建立 15 分鐘到 3 天、仍 `pending`／`expired` 的 PayUni 交易，每輪最多 20 筆、商家輪流、40 秒後不再開始新的查詢；查到已付款或失敗就走與回呼相同的入帳路徑；商家的方案與帳單付款查到逾期，或最後一次仍查無時，會關閉那筆付款讓商家能重新付款（A21-02，AuditLog `platform_payment_closed_unpaid`；買家訂單不變）。需要人工時看 Sentry `payment-reconcile-manual-review` 與平台後台 webhook 頁的 `needs_manual_reconciliation`（見 `docs/domain-workflows.md`「付款通知遺失時的主動查詢」）。**部署環境要設 `PAYMENT_RECONCILE_ENABLED=true` 才會執行**（Vercel staging 專案的 Preview 環境變數；排程端不用設）；沒設時回 200 `skipped: "disabled"`，什麼都不查。Production 預設關閉，設這個值需 owner 同意 |
 | `/api/jobs/stream-ready-sync` | 是 | 每 5 分鐘 | POST＋`JOB_SECRET`／GET＋`CRON_SECRET` | A4-04：Cloudflare Stream 影片就緒的備援（webhook 為主；一個 Cloudflare 帳號只能設一個 webhook 網址）。掃上傳（`Video.updatedAt`）後 5 分鐘到 24 小時、`sourceType = cloudflare_stream`、仍 `processing` 且未就緒、有 `cloudflareStreamUid` 的影片，以唯讀 `GET /stream/{uid}` 查詢；依上次查詢時間由舊到新、商家輪流，每輪最多 10 次查詢、30 秒後不再開始新的查詢、單次 8 秒；每支影片依上傳時間退避（1 小時內每輪、6 小時內約 30 分鐘、之後約 2 小時，計數在 `AccountRateLimitBucket`）。只有 Cloudflare 回 `readyToStream: true` 才寫回，走與 webhook 相同的程式（`src/lib/cloudflare-stream-video-sync.ts`），並要求影片的現行資產仍是這個上傳；未就緒、錯誤、逾時都不寫。404（上傳未完成或已過期）記 `notFound`、6 小時內不再查、不送 Sentry；其他查詢錯誤每輪彙總送一次 Sentry warning（`stream_ready_sync_job`／`provider_query`，`status` 只有類別與次數）。沒設定 Cloudflare Stream 時回 200 `skipped: "provider_unavailable"`。部署前就卡住超過 24 小時的影片：用 `POST /api/admin/ops/cloudflare/stream-ready-sync`（`JOB_SECRET`，`{"maxAgeHours":720}`）手動補跑，步驟見 `docs/operations/stream-signed-urls-plan.md` §9.1 |
 | `/api/cron/live-media` | 需開啟 | 每 5 分鐘 | POST＋`JOB_SECRET`（新增）／GET＋`CRON_SECRET` | 只在 `vars.SCHEDULED_JOBS_ENABLE_LIVE_MEDIA=true` 時排程。瀏覽器直播封測隱藏（D-09），未設定 `CELEBRATEDEAL_MEDIA_ORIGIN` 時固定回 503，預設排程會讓每次執行都標紅 |
@@ -135,6 +135,15 @@ job 最後一段補跑 `payment_paid` 自動化，結果放在回應的 `payment
 | repo variable `SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true` | 開始每日執行 billing-cycle（開立帳單、標記逾期） | billing 對商家開放、owner 同意後再開（「開立當下就逾期」已於 2026-12-23 修正：開立後 7 天才逾期） |
 
 恢復：刪除 `SCHEDULED_JOBS_PAUSED` 或改成 `false`，再用 `workflow_dispatch` 手動跑一次 `all` 確認全部 `ok`。`all` 不會執行 billing-cycle（除非已設 `SCHEDULED_JOBS_ENABLE_BILLING_CYCLE=true`），也不會執行 live-media（除非已設 `SCHEDULED_JOBS_ENABLE_LIVE_MEDIA=true`）。要單獨驗證 billing-cycle，先確認 owner 同意在 staging 開立帳單，再單選 `billing-cycle` dispatch。
+
+### 3.3 webhook-retry 回應裡的 `planChanges`（A22-03）
+
+每月 1 日 00:00 UTC 之後，把商家預約的較便宜方案換上；每輪最多 500 家、20 秒，其餘下一輪再做，晚做的結果和準時相同。
+
+- `applied`：換好的家數。`left`：這一輪時間不夠、下一輪再做。
+- `notApplied`：沒有換。方案已下架時會同時收到 `scheduled_plan_change`／`plan_unavailable` 警示，稽核紀錄是「預約的方案已下架，未更換」，商家維持原方案，要由平台聯絡商家。
+- `failed`：個別商家失敗，下一輪會重試；連續多輪大於 0 時看 Sentry `source=scheduled_plan_change`、`operation=apply`。
+- `{ "failed": true }`：整步失敗，不影響付款重試；下一輪再做。
 
 ## 4. 次要路徑：Vercel Cron（Production 用，目前未啟用）
 

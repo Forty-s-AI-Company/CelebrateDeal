@@ -1662,3 +1662,14 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算。
 - 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式不會恢復舊價格。
 - 驗證：`src/lib/billing-plan-prices-migration.db.test.ts`。
+
+## 2026-12-29 較便宜的方案下個月 1 日才換（A22-03）
+
+- 沒有新增 model、欄位或 migration。`VendorSubscription.status`（自由字串，沒有 CHECK）多兩個值：`scheduled`（預約下個月生效，`startedAt` = 該月 1 日 00:00 UTC，`endedAt` 為空）與 `schedule_cancelled`（取消，`endedAt` = 取消時間）。
+- 不變量：
+  - 讀方案的地方只認 `active`／`ended`（月結、額度、推薦、報表）或 `pending_payment`／`payment_failed`／`payment_superseded`（結帳），所以兩個新值在生效前沒有作用。
+  - 每個商家最多一筆 `scheduled`：建立前先在同一個 Serializable 交易取消舊的。
+  - 生效時舊方案 `endedAt` 與新方案 `startedAt` 都等於預定的 1 日，不是執行時間（`src/lib/scheduled-plan-change.ts`）。
+  - 一筆 `scheduled` 只在當時還有有效的付費方案、而且目標方案仍 `isActive` 時才會變成 `active`。
+- 退版：只回滾程式時，`scheduled` 的列不會再生效也不會被取消，商家維持原方案；要處理請把它們改成 `schedule_cancelled`。規則上線前結帳付款、變成 `scheduled` 的列，回滾後要由財務決定是否退款。
+- 驗證：`src/lib/scheduled-plan-change.db.test.ts`（loopback 拋棄式 PostgreSQL，`public` 與 `wp18_ci` schema 各跑一次）。

@@ -75,6 +75,8 @@ import {
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
+import { SCHEDULED_PLAN_STATUS } from "@/lib/scheduled-plan-change";
+import { utcMonthKey } from "@/lib/settlement-month-scope";
 import { refundSettlementMonthKey, settlementMonthOfBookedPayment } from "@/lib/settlement-period";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
 import { PaymentProviderNotAllowedError, paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
@@ -761,7 +763,8 @@ async function accruePlatformReferralRenewalFromTrustedTransaction(
 /**
  * A21-10: commission for a referred vendor's later plan purchase. Only a
  * server-created plan checkout whose subscription this payment has just
- * activated for this vendor qualifies.
+ * activated for this vendor qualifies, or which it paid the next month of
+ * (A22-03); the plan's start is the month that was paid for.
  */
 async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   db: Parameters<typeof accruePlatformReferralPlanChangeCommission>[0],
@@ -769,7 +772,7 @@ async function accruePlatformReferralPlanChangeFromTrustedTransaction(
     vendorId: string;
     transaction: PaymentTransaction;
     trustedMetadata: unknown;
-    activatedSubscription: { id: string; vendorId: string; status: string } | null;
+    activatedSubscription: { id: string; vendorId: string; status: string; startedAt: Date } | null;
     providerName: string;
     eventIdentity: string;
     occurredAt: Date;
@@ -780,8 +783,9 @@ async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   const { activatedSubscription: subscription, transaction } = input;
   if (!input.currentTransactionExists || transaction.paymentMode !== "platform") return null;
   if (billingPurposeFromMetadata(input.trustedMetadata) !== "platform_subscription_checkout") return null;
-  if (!subscription || subscription.vendorId !== input.vendorId || subscription.status !== "active") return null;
+  if (!subscription || subscription.vendorId !== input.vendorId || !["active", SCHEDULED_PLAN_STATUS].includes(subscription.status)) return null;
   return accruePlatformReferralPlanChangeCommission(db, {
+    serviceMonthKey: utcMonthKey(subscription.startedAt),
     vendorId: input.vendorId,
     subscriptionId: subscription.id,
     paymentTransactionId: transaction.id,

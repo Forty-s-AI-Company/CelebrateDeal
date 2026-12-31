@@ -1,7 +1,7 @@
 import type { PaymentTransaction, Prisma } from "@prisma/client";
 import { platformPaymentWorkItemMarker } from "@/lib/platform-payment-work-items";
+import { applyDuePlanChange, cancelScheduledPlan } from "@/lib/scheduled-plan-change";
 
-type ProjectionDb = Pick<Prisma.TransactionClient, "vendorSubscription" | "vendorUsageLimit" | "refundRecord">;
 type ProjectionCheckDb = Pick<Prisma.TransactionClient, "vendorSubscription" | "refundRecord">;
 type RefundedPayment = Pick<PaymentTransaction, "id" | "vendorId" | "paymentMode" | "status" | "grossAmountCents" | "refundedAmountCents" | "metadata">;
 export class PlatformSubscriptionRefundProjectionError extends Error {
@@ -43,10 +43,12 @@ async function loadProjectableSubscription(
 /** All callers own the enclosing Serializable payment/refund transaction.
  * Provider metadata never selects a subscription: this is the persisted native
  * checkout metadata on the already validated payment row. */
-export async function applyPlatformSubscriptionRefundProjection(db: ProjectionDb, payment: RefundedPayment, occurredAt: Date) {
+export async function applyPlatformSubscriptionRefundProjection(db: Prisma.TransactionClient, payment: RefundedPayment, occurredAt: Date) {
   const target = platformSubscriptionRefundTarget(payment);
   if (!target) return null;
   if (payment.status !== "refunded") return null;
+  // A22-03: a cheaper plan whose month has begun is no longer this payment's.
+  const { state } = await applyDuePlanChange(db, { vendorId: payment.vendorId, asOf: occurredAt });
   const { subscription, planId } = await loadProjectableSubscription(db, payment, target, {
     refundedAmountCents: payment.refundedAmountCents,
     extraProcessedRefundCents: 0,
@@ -60,7 +62,10 @@ export async function applyPlatformSubscriptionRefundProjection(db: ProjectionDb
   if (platformPaymentWorkItemMarker(payment.metadata)) return updated;
   // Refund A can never rewrite the limits/counters of an independently active B.
   const remaining = await db.vendorSubscription.findFirst({ where: { vendorId: payment.vendorId, status: "active" }, select: { id: true } });
-  if (!remaining) await db.vendorUsageLimit.upsert({
+  if (remaining) return updated;
+  // The change was from this plan; it must not bring the merchant a plan later (A22-03).
+  await cancelScheduledPlan(db, { state: { active: [], scheduled: state.scheduled.filter((scheduled) => scheduled.id !== subscription.id) }, reason: "current_plan_refunded", at: occurredAt });
+  await db.vendorUsageLimit.upsert({
     where: { vendorId: payment.vendorId },
     create: { vendorId: payment.vendorId, billingPlanId: planId, entitlementStatus: "revoked", resetAt: new Date(Date.UTC(occurredAt.getUTCFullYear(), occurredAt.getUTCMonth() + 1, 1)) },
     update: { entitlementStatus: "revoked" },
