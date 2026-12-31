@@ -2,7 +2,13 @@ import { processDueLearnerNotifications } from "@/lib/learner-notification-job";
 import { NextResponse } from "next/server";
 import { requireCronSecret, requireJobSecret, unauthorizedJson } from "@/lib/api-security";
 import { processDueEmailDeliveries, processDuePostLiveFollowups, processDueSequenceEmailDeliveries } from "@/lib/email-delivery";
-import { EMAIL_DAILY_LIMIT_DEFERRED_STATUS, EMAIL_DAILY_LIMIT_SKIPPED_STATUS, emailDeliveryDispatchDeadline } from "@/lib/email-delivery-limits";
+import {
+  EMAIL_DAILY_LIMIT_DEFERRED_STATUS,
+  EMAIL_DAILY_LIMIT_SKIPPED_STATUS,
+  EMAIL_MONTHLY_LIMIT_DEFERRED_STATUS,
+  EMAIL_MONTHLY_LIMIT_EXPIRED_STATUS,
+  emailDeliveryDispatchDeadline,
+} from "@/lib/email-delivery-limits";
 import { processLiveReminderReconciliationJobs } from "@/lib/live-reminder-reconciliation";
 import {
   processDueLiveNotifications,
@@ -41,6 +47,9 @@ const SAFE_STATUSES = new Set([
   EMAIL_DAILY_LIMIT_DEFERRED_STATUS,
   // WO-B10 review M1: a reminder not sent because the daily limit was reached.
   EMAIL_DAILY_LIMIT_SKIPPED_STATUS,
+  // A22-02: marketing mail held by the plan's monthly limit, or ended after waiting 7 days for it.
+  EMAIL_MONTHLY_LIMIT_DEFERRED_STATUS,
+  EMAIL_MONTHLY_LIMIT_EXPIRED_STATUS,
   // WO-B10 review m1: one row's dispatch threw; it stays queued for a later round.
   "dispatch_error",
 ]);

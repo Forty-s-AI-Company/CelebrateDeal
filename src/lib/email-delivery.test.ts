@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => ({
     formSubmission: { count: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
     // F-036: dispatch reads the delivery vendor's suspension before claiming.
     vendor: { findUnique: vi.fn() },
+    // A22-02: marketing mail reads the vendor's plan; without one there is no monthly limit.
+    vendorSubscription: { findFirst: vi.fn(async () => null) },
   },
 }));
 
@@ -1292,9 +1294,9 @@ describe("email delivery outbox", () => {
     // F-3 sequence and F-4 delayed automation e-mails, and their stale leases, are left to processDueSequenceEmailDeliveries.
     const timeBound = { notIn: ["sequence_email", "automation_step"] };
     expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: expect.objectContaining({ status: "sending", trigger: timeBound }) }));
-    // WO-B10: fresh due mail first, then the daily-limit backlog, both of this pass's triggers.
+    // WO-B10, A22-02: fresh due mail first, then the backlog of the daily and monthly limits, both of this pass's triggers.
     expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), expect.objectContaining({ OR: expect.any(Array) })] } }));
-    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(3, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), { lastErrorCode: { startsWith: "daily_limit_deferred" } }] } }));
+    expect(mocks.db.emailDelivery.findMany).toHaveBeenNthCalledWith(3, expect.objectContaining({ where: { AND: [expect.objectContaining({ trigger: timeBound }), { OR: [{ lastErrorCode: { startsWith: "daily_limit_deferred" } }, { lastErrorCode: { startsWith: "monthly_limit_deferred" } }] }] } }));
     expect(mocks.db.emailDelivery.findMany).toHaveBeenCalledTimes(3);
     expect(mocks.sendTransactionalEmail).not.toHaveBeenCalled();
   });

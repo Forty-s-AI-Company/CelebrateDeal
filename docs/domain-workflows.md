@@ -203,7 +203,7 @@
 
 回歸測試：`src/lib/safe-recipient-name.test.ts`、`src/lib/email-delivery-recipient-name.test.ts`、`src/lib/commerce-order-email.test.ts`、`src/lib/automation-generic-email.test.ts`，以及 DB 測試 `src/lib/sequence-email-dispatch.db.test.ts`（經真正的寄送流程檢查 HTML 與純文字）、`src/lib/live-notification-delivery.db.test.ts`、`src/lib/live-session-switch.db.test.ts`（經報名 API：已驗證報名的「你已報名」通知帶它自己存的姓名，不帶這次請求填的姓名）；共用案例在 `src/test/recipient-name-cases.ts`。
 
-### 寄送吞吐、每日上限與失敗原因（WO-B10，2026-12）
+### 寄送吞吐、每日與每月上限、失敗原因（WO-B10、A22-02，2026-12）
 
 設定都在 `src/lib/email-delivery-limits.ts`，部署前由 `getEnvCheckReport` 檢查；值不合法時 preflight 失敗，執行時退回預設值。
 
@@ -222,6 +222,16 @@
 - **回滾**：把 `EMAIL_DAILY_LIMIT_ENFORCED` 移除或設 `false` 後，每輪寄信工作開始時 `releaseDailyLimitDeferrals` 把還在等隔天的信放出到現在（保留標記，讓上一點的時間計算照樣成立），不用等到隔天。
 - 延遲步驟 worker 計算待寄序列信（`countPendingSequenceEmails`）時不算被延到之後的信，一家商家的積壓不會佔掉所有商家建立新步驟信的額度。
 - **寄送紀錄頁**（`/messages/deliveries`）：未強制時只顯示「今日已寄 X 封」並說明尚未設定每日上限（不顯示預設的 1,000）；強制時顯示「今日已寄 X／上限 Y」、因上限延後與今日因上限未寄出的提醒封數，並逐類說明上面的規則，達 80% 與達上限各有提示。失敗原因由 `describeEmailDeliveryReason`（`src/lib/email-delivery-error-reasons.ts`）把 `lastErrorCode` 轉成白話與色調：寄送問題紅色、延後藍色、因上限未寄出橘色，退訂、黑名單、被新設定取代、場次取消或改報（`session_cancelled`／`session_changed`）、收件人已購買而停止序列或自動化延遲步驟（`sequence_recipient_purchased`／`automation_recipient_purchased`，後者由 B5 寫入）等正常結果灰色；未知代碼顯示「寄送服務回報錯誤，請聯絡客服。」，畫面不顯示原始代碼或寄信供應商名稱。一個原始碼掃描測試確認寫進 `EmailDelivery.lastErrorCode` 的代碼都有白話說明，另一個掃描 `src/lib` 所有匯出的 `*_SUPERSEDED_CODE` 常數。
+- **每商家每月上限**（A22-02，owner 2026-12-29 決定）：上限＝商家目前有效方案（`status = active`、`startedAt` 最新的一筆）的 `BillingPlan.includedEmails`；沒有方案或 0＝不限。沒有環境變數開關，方案有數字就生效；每日上限的設定與開關不受影響。
+  - **用量**＝這家商家 UTC 當月已寄出（`sentAt`）＋正在寄送中的所有信，月份與用量、月結相同（台灣時間每月 1 日早上 8 點換月）。計數用 `(vendorId, status, sentAt)` 索引；同一輪工作內，10 分鐘以前已寄出的部分每家商家只加總一次（`MonthlyEmailUsageRound`），之後每封只再數最近幾分鐘與寄送中的信。
+  - **分類沿用 `dailyLimitClass`**：交易類與直播提醒永遠不受每月上限影響，只計入用量，所以用量可能超過上限。行銷類在用量達到上限時暫停（不預留 80%），檢查與搶租約在同一個商家層 advisory lock 內，並行不會超寄；每月上限先判斷，再判斷每日上限。
+  - **暫停**：不搶租約、不用掉重試次數、狀態不變，`lastErrorCode = monthly_limit_deferred:<第一次暫停的毫秒>[:<失敗代碼>]`，這家商家其他已到期的行銷信（每次最多 5,000 封）一起延到下一個 UTC 日 0 點再檢查。每天檢查一次；換到額度較高的方案或進入新月份後，下一次檢查就會繼續寄。
+  - **超過 7 天**：從第一次暫停起算超過 7 天的行銷信不再寄，結束為 `suppressed`、`monthly_limit_expired`，有額度了也不寄。中間被每日上限再延後、或放出後寄送失敗又被暫停，都從第一次暫停起算。已放出、正在重試而且還有額度的信照常寄。
+  - **6 小時規則**：被每月上限暫停過的序列信與延遲自動化信，以搶到租約的時間當作放出時間（不是到期時間），積壓寄得慢也不會被丟掉；放出後標記為 `monthly_limit_released:<放出毫秒>:<第一次暫停毫秒>[:<失敗代碼>]`，重試、租約回收與手動重新排程都保留。暫停中的信不開放「重新排程」。
+  - 被每月上限暫停的信一律不算進 `countPendingSequenceEmails`（到期後也不算），一家商家的積壓不會讓其他商家的步驟信停止建立；放出的積壓排在新信之後，依建立順序寄。
+  - 同一人在同一條序列一次只有一封待寄信：前一封暫停期間，後面的步驟會等待，過了自己的時間 24 小時就照既有規則跳過，不會補寄。
+  - 稽核紀錄：`email_delivery_deferred_monthly_limit`／`email_delivery_expired_monthly_limit`。
+  - **畫面**：只有用量頁（`/billing/usage`）的「本月寄信」一格；達到上限時同一格顯示「行銷信已暫停，下個月恢復」。寄送紀錄頁逐封顯示暫停或過期的原因。沒有彈窗、橫幅或通知信。
 - **開啟強制前**：
   - ~~用量計數需要 `(vendorId, status, sentAt)` 索引~~：A8-05 已加（`20261209101000_email_delivery_vendor_status_sent_at_idx`，`CONCURRENTLY`）；用量計數只讀當天各狀態的索引範圍加上 `sending`（複審 R-m4 已處理）。
   - 同一序列的後一步可能在前一步被延後時先建立、先寄出，造成順序顛倒；商家長期超過行銷門檻時，延遲步驟 worker 仍會為它建立新步驟信，積壓越堆越多。開啟前要讓 worker 跳過超過行銷門檻的商家（複審 R-m3）。

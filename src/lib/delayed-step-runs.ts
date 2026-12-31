@@ -15,7 +15,7 @@ import { createLiveViewerUrl } from "@/lib/live-public-url";
 import { isFixedSessionLive } from "@/lib/live-fixed-sessions";
 import { hasOnlySupportedMessageTemplateVariables, renderMessageTemplate } from "@/lib/message-template";
 import { isTransactionalEmailConfigured } from "@/lib/email";
-import { EMAIL_DAILY_LIMIT_DEFERRED_CODE } from "@/lib/email-delivery-limits";
+import { EMAIL_DAILY_LIMIT_DEFERRED_CODE, EMAIL_MONTHLY_LIMIT_DEFERRED_CODE } from "@/lib/email-delivery-limits";
 import { captureOperationalError } from "@/lib/monitoring";
 import { PAYMENT_PAID_RUN_ORDER_SELECT, paymentPaidRunOrderCounts } from "@/lib/payment-paid-run-order";
 import { isFeatureEnabled } from "@/lib/vendor-feature-toggles";
@@ -987,11 +987,19 @@ export async function countPendingSequenceEmails(db: Pick<Database, "emailDelive
       // A suspended vendor's queue is not dispatched and must not block others.
       vendor: { is: { suspendedAt: null } },
       // WO-B10: neither is one vendor's mail the daily limit moved to a later day.
+      // A22-02: nor what the monthly limit holds, also once it is due again. It
+      // is sent after fresh mail (dueDeliveryPage), and days of it must not
+      // stop every other vendor's steps until it is gone.
       OR: [
         { lastErrorCode: null },
-        { nextAttemptAt: null },
-        { nextAttemptAt: { lte: now } },
-        { NOT: { lastErrorCode: { startsWith: EMAIL_DAILY_LIMIT_DEFERRED_CODE } } },
+        {
+          NOT: { lastErrorCode: { startsWith: EMAIL_MONTHLY_LIMIT_DEFERRED_CODE } },
+          OR: [
+            { nextAttemptAt: null },
+            { nextAttemptAt: { lte: now } },
+            { NOT: { lastErrorCode: { startsWith: EMAIL_DAILY_LIMIT_DEFERRED_CODE } } },
+          ],
+        },
       ],
     },
   });

@@ -1,8 +1,11 @@
 import {
   EMAIL_DAILY_LIMIT_DEFERRED_CODE,
   EMAIL_DAILY_LIMIT_SKIPPED_CODE,
+  EMAIL_MONTHLY_LIMIT_DEFERRED_CODE,
+  EMAIL_MONTHLY_LIMIT_EXPIRED_CODE,
   failureBeforeDailyLimitDeferral,
   isDailyLimitDeferredCode,
+  isLimitDeferredCode,
   REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE,
   underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
@@ -25,8 +28,8 @@ export const EMAIL_DELIVERY_UNKNOWN_ERROR_REASON = "寄送服務回報錯誤，�
 /**
  * How the log presents a reason (review m3):
  * - `error`: a sending problem the merchant may need to act on (red).
- * - `info`: held back by the daily limit, sent later (blue).
- * - `warning`: not sent because of the daily limit (orange).
+ * - `info`: held back by the daily or monthly limit, sent later (blue).
+ * - `warning`: not sent because of one of them (orange).
  * - `neutral`: a normal outcome, e.g. replaced by newer settings or the
  *   recipient opted out; nothing went wrong (grey).
  */
@@ -82,6 +85,14 @@ const REASONS: Readonly<Record<string, Reason>> = {
     text: "因每日上限未寄出：今天的寄信量已達上限，這封提醒過了時間就沒有意義，所以不會補寄。",
     tone: "warning",
   },
+  [EMAIL_MONTHLY_LIMIT_DEFERRED_CODE]: {
+    text: "本月寄信量已達方案上限，這封行銷信暫停寄送；下個月或改用較高的方案後會自動寄出，暫停超過 7 天就不再寄。",
+    tone: "info",
+  },
+  [EMAIL_MONTHLY_LIMIT_EXPIRED_CODE]: {
+    text: "本月寄信量已達方案上限，這封行銷信暫停超過 7 天，不會再寄出。",
+    tone: "warning",
+  },
 };
 
 /** Every code the delivery log can explain (a test keeps it in step with the codes the code base writes). */
@@ -112,6 +123,9 @@ export function describeEmailDeliveryReason(code: string | null | undefined): Em
     return { text: DEFERRAL_TEXT, tone: "info", ...(previous ? { earlier: reasonFor(previous) } : {}) };
   }
   const failure = underlyingDeliveryErrorCode(code);
+  if (isLimitDeferredCode(code)) {
+    return { ...reasonFor(EMAIL_MONTHLY_LIMIT_DEFERRED_CODE), ...(failure ? { earlier: reasonFor(failure) } : {}) };
+  }
   return failure ? reasonFor(failure) : null;
 }
 

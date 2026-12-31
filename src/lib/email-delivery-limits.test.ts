@@ -26,6 +26,16 @@ import {
   emailDeliveryDispatchDeadline,
   failureBeforeDailyLimitDeferral,
   isDailyLimitDeferredCode,
+  isLimitDeferredCode,
+  limitReleaseAtClaim,
+  limitReleasedCode,
+  loadEmailMonthlyUsage,
+  monthlyLimitDeferredCode,
+  monthlyLimitHeldSince,
+  MonthlyEmailUsageRound,
+  nextMonthlyLimitCheck,
+  parseLimitReleasedCode,
+  utcMonthWindow,
   parseDailyLimitReleasedCode,
   underlyingDeliveryErrorCode,
   loadEmailDailyUsage,
@@ -201,5 +211,81 @@ describe("Taiwan calendar day", () => {
     const count = vi.fn().mockResolvedValue(0);
     await expect(loadEmailDailyUsage({ emailDelivery: { count } } as never, "vendor-a", new Date(), { limit: 1000, enforced: false }))
       .resolves.toMatchObject({ limit: null, enforced: false });
+  });
+});
+
+describe("monthly e-mail limit of the plan (A22-02)", () => {
+  const since = new Date("2026-03-10T03:00:00.000Z");
+  const now = new Date("2026-03-12T09:00:00.000Z");
+  const held = `monthly_limit_deferred:${since.getTime()}`;
+
+  it("uses UTC months, and looks again at the next UTC day so a new month is never missed", () => {
+    expect(utcMonthWindow(new Date("2026-12-31T23:59:59.999Z"))).toEqual({ start: new Date("2026-12-01T00:00:00.000Z"), end: new Date("2027-01-01T00:00:00.000Z") });
+    expect(utcMonthWindow(new Date("2027-01-01T00:00:00.000Z"))).toEqual({ start: new Date("2027-01-01T00:00:00.000Z"), end: new Date("2027-02-01T00:00:00.000Z") });
+    expect(nextMonthlyLimitCheck(new Date("2026-02-28T16:00:00.000Z"))).toEqual(new Date("2026-03-01T00:00:00.000Z"));
+    expect(nextMonthlyLimitCheck(new Date("2026-03-01T00:00:00.000Z"))).toEqual(new Date("2026-03-02T00:00:00.000Z"));
+  });
+
+  it("keeps the first hold and the last failure through every marker", () => {
+    expect(monthlyLimitDeferredCode(null, since)).toBe(held);
+    expect(monthlyLimitDeferredCode("network", since)).toBe(`${held}:network`);
+    expect(monthlyLimitDeferredCode(`daily_limit_deferred:daily_limit_released:5:network`, since)).toBe(`${held}:network`);
+    for (const code of [held, `daily_limit_deferred:${held}`, `monthly_limit_released:${now.getTime()}:${since.getTime()}`]) {
+      expect(monthlyLimitHeldSince(code)).toEqual(since);
+      expect(monthlyLimitDeferredCode(code, now)).toBe(held);
+      expect(monthlyLimitDeferredCode(`${code}:network`, now)).toBe(`${held}:network`);
+      expect(underlyingDeliveryErrorCode(code)).toBeNull();
+      expect(underlyingDeliveryErrorCode(`${code}:network`)).toBe("network");
+    }
+    for (const code of [null, "network", "daily_limit_deferred:network", "monthly_limit_expired", "monthly_limit_deferred"]) expect(monthlyLimitHeldSince(code)).toBeNull();
+    expect([held, `daily_limit_deferred:${held}`, "daily_limit_deferred"].map(isLimitDeferredCode)).toEqual([true, true, true]);
+    expect([null, "network", "monthly_limit_expired", `monthly_limit_released:1:${since.getTime()}`, "daily_limit_released:1"].map(isLimitDeferredCode)).toEqual([false, false, false, false, false]);
+  });
+
+  it("releases mail the monthly limit held at its claim, and mail only the daily limit held when it came due", () => {
+    const due = new Date("2026-03-12T00:00:00.000Z");
+    expect(limitReleaseAtClaim(held, due, now)).toEqual({ releasedAt: now, heldSince: since });
+    expect(limitReleaseAtClaim(`daily_limit_deferred:${held}`, due, now)).toEqual({ releasedAt: now, heldSince: since });
+    expect(limitReleaseAtClaim("daily_limit_deferred:network", due, now)).toEqual({ releasedAt: due, heldSince: null });
+    expect(limitReleaseAtClaim("network", due, now)).toBeNull();
+    // A retry keeps the times of its first release.
+    for (const release of [{ releasedAt: due, heldSince: since }, { releasedAt: due, heldSince: null }]) {
+      const code = limitReleasedCode(release, "network");
+      expect(parseLimitReleasedCode(code)).toEqual(release);
+      expect(limitReleaseAtClaim(code, now, now)).toEqual(release);
+    }
+    expect(limitReleasedCode({ releasedAt: due, heldSince: null }, "network")).toBe(dailyLimitReleasedCode(due, "network"));
+  });
+
+  it("adds up the month once per round and vendor, then only counts the last minutes; the plan is read once", async () => {
+    const count = vi.fn().mockResolvedValueOnce(9_000).mockResolvedValueOnce(3).mockResolvedValueOnce(4).mockResolvedValueOnce(5).mockResolvedValue(0);
+    const findFirst = vi.fn().mockResolvedValue({ plan: { includedEmails: 10_000 } });
+    const database = { emailDelivery: { count }, vendorSubscription: { findFirst } } as never;
+    const round = new MonthlyEmailUsageRound();
+    await expect(round.used(database, "vendor-a", now)).resolves.toBe(9_003);
+    await expect(round.used(database, "vendor-a", new Date(now.getTime() + 60_000))).resolves.toBe(9_004);
+    const until = new Date("2026-03-12T08:50:00.000Z");
+    expect(count.mock.calls.map(([args]) => args.where.sentAt ?? args.where.OR[0].sentAt)).toEqual([
+      { gte: new Date("2026-03-01T00:00:00.000Z"), lt: until },
+      { gte: until, lt: new Date("2026-04-01T00:00:00.000Z") },
+      { gte: until, lt: new Date("2026-04-01T00:00:00.000Z") },
+    ]);
+    expect(count.mock.calls.every(([args]) => args.where.vendorId === "vendor-a")).toBe(true);
+    // A round that runs into a new month starts over.
+    await expect(round.used(database, "vendor-a", new Date("2026-04-01T00:00:00.000Z"))).resolves.toBe(5);
+    expect(count.mock.calls[3]![0].where.sentAt).toEqual({ gte: new Date("2026-04-01T00:00:00.000Z"), lt: new Date("2026-04-01T00:00:00.000Z") });
+
+    await expect(round.limit(database, "vendor-a")).resolves.toBe(10_000);
+    await expect(round.limit(database, "vendor-a")).resolves.toBe(10_000);
+    expect(findFirst).toHaveBeenCalledExactlyOnceWith({
+      where: { vendorId: "vendor-a", status: "active" },
+      orderBy: { startedAt: "desc" },
+      select: { plan: { select: { includedEmails: true } } },
+    });
+  });
+
+  it("reports no limit for a vendor without an active plan", async () => {
+    const database = { emailDelivery: { count: vi.fn().mockResolvedValue(6) }, vendorSubscription: { findFirst: vi.fn().mockResolvedValue(null) } } as never;
+    await expect(loadEmailMonthlyUsage(database, "vendor-a", now)).resolves.toEqual({ used: 12, limit: 0 });
   });
 });
