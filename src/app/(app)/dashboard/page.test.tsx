@@ -19,6 +19,9 @@ vi.mock("./dashboard-kpis", () => ({
   default: (props: { vendorId: string; showCommission?: boolean }) => <section data-test="kpis" data-vendor={props.vendorId} data-commission={String(props.showCommission)} />,
   DashboardSecondaryMetrics: (props: { vendorId: string; showCommission?: boolean }) => <section data-test="secondary" data-vendor={props.vendorId} data-commission={String(props.showCommission)} />,
 }));
+vi.mock("./dashboard-course-earnings", () => ({
+  DashboardCourseEarnings: (props: { vendorId: string; vendorMemberId: string; role: string }) => <section data-test="course-earnings" data-vendor={props.vendorId} data-member={props.vendorMemberId} data-role={props.role} />,
+}));
 vi.mock("./dashboard-details-client", () => ({ default: () => <div data-test="details" /> }));
 // The async server components are covered in dashboard-onboarding.test.tsx; here only the page's wiring.
 vi.mock("./dashboard-onboarding", () => ({
@@ -79,6 +82,18 @@ describe("/dashboard route shell", () => {
     expect(secondary).toBeLessThan(html.indexOf('data-test="card-complete"'));
     // Only the KPI and details scopes carry data-dashboard-scope (browser probes count exactly two).
     expect(html).not.toContain("data-dashboard-scope=\"secondary");
+  });
+
+  it("asks for the member's own course shares only while the courses module is open", async () => {
+    const member = { id: "member-student", role: "admin", status: "active" };
+    mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member }, vendor });
+    expect(renderToStaticMarkup(await DashboardPage({}))).not.toContain('data-test="course-earnings"');
+
+    mocks.requireVendorContext.mockResolvedValue({ auth: { user: { id: "user-dashboard" }, member }, vendor: { ...vendor, betaFeatureGrants: ["courses"] } });
+    const html = renderToStaticMarkup(await DashboardPage({}));
+    expect(html).toContain('data-test="course-earnings" data-vendor="vendor-dashboard" data-member="member-student" data-role="admin"');
+    expect(html.indexOf('data-test="course-earnings"')).toBeLessThan(html.indexOf('data-dashboard-region="kpis"'));
+    expect(mocks.dbCalls).toBe(0);
   });
 
   it("redirects support before creating any dashboard read model", async () => {

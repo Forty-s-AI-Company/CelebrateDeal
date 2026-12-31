@@ -3,9 +3,10 @@ import { redirect } from "next/navigation";
 import { PageHeader } from "@/components/ui";
 import { requireVendorContext } from "@/lib/auth";
 import { applyE2eLoadingDelay } from "@/lib/e2e-loading-diagnostic";
-import { isCardBindingRequired } from "@/lib/feature-gates";
+import { isCardBindingRequired, isFeatureEnabled } from "@/lib/feature-gates";
 import { trackingConfiguredFor } from "@/lib/merchant-onboarding-data";
 import { isVendorFinanceRole } from "@/lib/vendor-roles";
+import { DashboardCourseEarnings } from "./dashboard-course-earnings";
 import DashboardDetailsClient from "./dashboard-details-client";
 import { parseDashboardDetailsDiagnosticDelay } from "./dashboard-details-diagnostic";
 import DashboardKpis, { DashboardSecondaryMetrics } from "./dashboard-kpis";
@@ -63,6 +64,13 @@ export default async function DashboardPage({ searchParams }: {
           </Suspense>
         ) : undefined}
       />
+
+      {/* A22-07: the member's own course shares; nothing at all for members who have none. */}
+      {auth.member && isFeatureEnabled(vendor, "courses") ? (
+        <Suspense fallback={null}>
+          <DashboardCourseEarnings vendorId={vendor.id} vendorMemberId={auth.member.id} role={auth.member.role} />
+        </Suspense>
+      ) : null}
 
       <div className="flex flex-col">
         {/* Unfinished onboarding sits above the key figures on desktop; on phones the card orders itself
