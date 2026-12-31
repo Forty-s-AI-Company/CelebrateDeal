@@ -2,9 +2,11 @@ import type { NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
 import {
   ATTRIBUTION_COOKIE,
+  REGISTRATION_ENTRY_COOKIE,
   VISITOR_COOKIE,
   attributionCookieOptions,
   encodeAttributionCookie,
+  encodeRegistrationEntryCookie,
   hasNewerAttribution,
   recordClickAttribution,
   visitorIdFromRequest,
@@ -50,6 +52,12 @@ export function stickEntryClick(request: Request, response: NextResponse, entry:
   response.cookies.set(VISITOR_COOKIE, entry.visitorId, attributionCookieOptions(request));
   stickAttribution(request, response, entry.clickId, entry.visitorId);
   return response;
+}
+
+/** Remembers that this browser's newest registration is the one this click stands for. */
+export function stickRegistrationEntry(request: Request, response: NextResponse, entry: { clickId: string; visitorId: string }) {
+  response.cookies.set(REGISTRATION_ENTRY_COOKIE, encodeRegistrationEntryCookie({ ...entry, issuedAt: Date.now() }), attributionCookieOptions(request));
+  return stickEntryClick(request, response, entry);
 }
 
 export function safeLandingPath(value: string) {

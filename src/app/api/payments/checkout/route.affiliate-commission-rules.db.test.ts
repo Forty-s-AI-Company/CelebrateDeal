@@ -17,8 +17,13 @@ import { POST as checkout } from "./route";
 // Owner rules 2026-12-29 (A22-04): no promoter commission on a course order, on
 // the promoter's own purchase, or when the promoter was switched off before the
 // payment. Admission, checkout, order, paid and refund events, commissions and
-// ledger rows are real on PostgreSQL; only the per-IP limiter, outbound mail
-// and e-invoicing are isolated. Synthetic data.
+// ledger rows are real on PostgreSQL; only the per-IP limiter, outbound mail,
+// e-invoicing and alerts are isolated. Synthetic data.
+const monitoring = vi.hoisted(() => ({ captureOperationalError: vi.fn() }));
+vi.mock("@/lib/monitoring", async (original) => ({
+  ...await original<typeof import("@/lib/monitoring")>(),
+  captureOperationalError: monitoring.captureOperationalError,
+}));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 vi.mock("@/lib/commerce-order-email", () => ({ ensureCommerceOrderPaidDelivery: vi.fn() }));
 vi.mock("@/lib/taiwan-electronic-invoice", () => ({ reconcileElectronicInvoiceAfterPayment: vi.fn() }));
@@ -432,6 +437,30 @@ describe("a promoter switched off before the payment", () => {
     expect(await booked(payment)).toEqual([[t.promoter.id, 1_000, 10_000, "pending"]]);
   });
 
+  it("gives a student none of the course price once their promoter account is switched off, also after it is switched on again (M-3)", async () => {
+    const t = await tenant(1_000);
+    const c = await splitCourse(t);
+    // Not bound to a promoter account: the membership alone decides, as before.
+    const unbound = await c.buy();
+    await processPaymentWebhook(paidEvent(unbound));
+    expect(await c.split(unbound)).toEqual([[c.instructor.id, 80_000], [c.student.id, 20_000]]);
+
+    await db.teamMembership.update({ where: { id: c.student.id }, data: { affiliateId: t.promoter.id } });
+    const [before, after] = [await c.buy(), await c.buy()];
+    await processPaymentWebhook(paidEvent(before));
+    await setActive(t.promoter.id, false);
+    await processPaymentWebhook(paidEvent(after));
+    await expectPaid(after);
+    expect(await c.split(after)).toEqual([[c.instructor.id, PRICE_CENTS]]);
+    expect(await db.teamConversionAttribution.count({ where: { vendorId: t.vendor.id, paymentTransactionId: after.id } })).toBe(0);
+
+    await setActive(t.promoter.id, true);
+    await processPaymentWebhook(paidEvent(after));
+    await processPaymentWebhook(paidEvent(before));
+    expect(await c.split(after)).toEqual([[c.instructor.id, PRICE_CENTS]]);
+    expect(await c.split(before)).toEqual([[c.instructor.id, 80_000], [c.student.id, 20_000]]);
+  });
+
   it("gives the whole course price to the instructor when the student left the team, and completes the payment", async () => {
     const t = await tenant(1_000);
     const c = await splitCourse(t);
@@ -455,6 +484,37 @@ describe("a promoter switched off before the payment", () => {
 
     await expectPaid(payment);
     expect(await c.split(payment)).toEqual([[c.instructor.id, PRICE_CENTS]]);
+  });
+});
+
+describe("a chargeback notice of an order that paid nobody (m-4)", () => {
+  it.each(["dispute_opened", "dispute_released", "dispute_lost"] as const)("closes the %s notice and alerts finance once", async (eventType) => {
+    const t = await goodsTenant();
+    await db.affiliate.update({ where: { id: t.promoter.id }, data: { contactEmail: "course-rate-buyer@example.test" } });
+    const payment = await t.buyGoods();
+    await processPaymentWebhook(paidEvent(payment));
+    const payload = PaymentWebhookPayload.parse({ provider: "demo", eventType, eventId: `dispute-${randomUUID()}`, disputeCaseId: "synthetic-case", vendorId: payment.vendorId, orderNumber: payment.orderNumber, currency: "TWD" });
+    const event = await db.webhookEvent.create({ data: { vendorId: t.vendor.id, provider: "demo", eventId: payload.eventId, eventType, status: "received", payload: payload as Prisma.InputJsonObject } });
+    monitoring.captureOperationalError.mockClear();
+
+    await processPaymentWebhook(payload, event);
+
+    expect((await db.webhookEvent.findUniqueOrThrow({ where: { id: event.id } })).status).toBe("processed");
+    await expectPaid(payment);
+    expect(await ledger(payment)).toEqual([]);
+    expect(monitoring.captureOperationalError.mock.calls).toEqual([[expect.any(Error),
+      { source: "payment_webhook", operation: "dispute_without_commission", provider: "demo", status: eventType, webhookEventId: event.id },
+      { level: "error", fingerprint: ["payment-dispute-without-commission", "demo"] }]]);
+  });
+
+  it("does not alert for an order whose commission takes the dispute", async () => {
+    const t = await goodsTenant();
+    const payment = await t.buyGoods();
+    await processPaymentWebhook(paidEvent(payment));
+    monitoring.captureOperationalError.mockClear();
+    await processPaymentWebhook(PaymentWebhookPayload.parse({ provider: "demo", eventType: "dispute_opened", eventId: randomUUID(), disputeCaseId: "synthetic-case", vendorId: payment.vendorId, orderNumber: payment.orderNumber, currency: "TWD" }));
+    expect(await ledger(payment)).toEqual([["accrual", 10_000], ["dispute_opened", 0]]);
+    expect(monitoring.captureOperationalError).not.toHaveBeenCalled();
   });
 });
 

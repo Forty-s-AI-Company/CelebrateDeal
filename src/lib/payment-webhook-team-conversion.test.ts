@@ -141,7 +141,9 @@ describe("reconcileTeamConversionAttribution for a course payment (owner rule 20
     }));
     expect(db.teamMembership.findFirst).toHaveBeenCalledTimes(1);
     expect(db.teamMembership.findFirst).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-1", id: "member-g", teamId: "team-1", status: "ACTIVE", leftAt: null },
+      where: { vendorId: "vendor-1", id: "member-g", teamId: "team-1", status: "ACTIVE", leftAt: null,
+        // A22-04: a bound promoter account that is switched off ends the share too.
+        OR: [{ affiliateId: null }, { affiliate: { is: { isActive: true } } }] },
       select: { id: true },
     });
   });

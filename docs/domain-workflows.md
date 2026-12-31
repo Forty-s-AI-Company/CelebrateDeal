@@ -62,7 +62,7 @@
 - **按下去才問**：瀏覽器按商品按鈕時 POST `/api/live-product-destination`，只帶直播、商品與進場線索（`sourcePage`、`share`、`ref`），不能帶目的地；回應 `private, no-store`。頁面本身與任何共用快取都不含下線的連結。沒有下線歸因的觀眾不發這個請求，行為與速度不變。查詢失敗會重試一次；兩次合計最多等 5 秒，仍失敗就走上線原本的連結。
 - **伺服器怎麼判斷**（`src/lib/live-partner-destination.ts`）：先確認直播屬於該商家、可公開觀看、商品在這場直播內；再由 `src/lib/live-partner-entry.ts` 決定這位觀眾算哪位下線，並用佣金歸因同一支 `resolveTeamFunnelAttribution` 驗證推廣頁仍公開或分享碼仍有效、下線仍在隊；最後只讀**歸因到的那位下線**自己的夥伴頁。推廣頁網址帶了別的成員的 `ref` 時（只看這次請求的網址；舊的歸因 cookie 或請求內容裡的推廣碼不算，A22-04），業績算那位成員，所以走那位成員自己頁面的設定（沒有就走上線原本的），不用頁主的連結；而且那位成員在這場直播必須有**有效的分享連結**或自己**公開中的推廣頁**（沒有有效分享時只看公開中的頁面），否則走上線的連結，也不回傳名稱。公開頁網址加推廣碼任何人都組得出來，不能讓已停用的分享或已關閉的頁面復活；業績歸屬規則不變。分享連結不要求下線自己的頁面已公開。
 - **誰是這位觀眾的下線（優先順序）**：與結帳把**團隊業績**算給誰相同，按鈕與團隊業績一定是同一位。商家推廣佣金也是同一位；唯一例外是報名之後又點了別人的連結，見第 1 項。
-  1. **這個瀏覽器已驗證的報名**（簽章報名 cookie）：用報名當時存下的 `TeamLeadAttribution`。付款通知也先看它，之後點別位下線的連結也不變（「名單優先於點擊」，見「直播報名與銷售專案」）。**已知且不改的例外**：已驗證報名的 bea 觀眾之後點 cal 的連結再購買，團隊歸因與按鈕是 bea，商家推廣佣金是 cal。報名屬於同商家的別場直播時，業績仍算那筆報名的下線，所以這場的線索若是別位下線就走上線的連結。這場直播的報名沒有下線歸因時只看第 2、3 項，不看第 4 項：提示可能是同一台瀏覽器的上一位報名者留下的。
+  1. **這個瀏覽器已驗證的報名**（簽章報名 cookie）：用報名當時存下的 `TeamLeadAttribution`；之後又在這個瀏覽器經另一位下線報名時，改用那次報名（A22-04）。付款通知也先看它，之後點別位下線的連結也不變（「名單優先於點擊」，見「直播報名與銷售專案」）。**已知且不改的例外**：已驗證報名的 bea 觀眾之後點 cal 的連結再購買，團隊歸因與按鈕是 bea，商家推廣佣金是 cal。報名屬於同商家的別場直播時，業績仍算那筆報名的下線，所以這場的線索若是別位下線就走上線的連結。這場直播的報名沒有下線歸因時只看第 2、3 項，不看第 4 項：提示可能是同一台瀏覽器的上一位報名者留下的。
   2. **網址上的新線索**（`sourcePage`、`share`、`ref`）：進場時同時記成最新一次點擊。線索已失效就走上線的連結，不退回較舊的線索。
   3. **保留的點擊**（簽章歸因 cookie `celebratedeal_attribution` 指到的 `TeamClickAttribution`，限這場直播、同一位訪客、30 天內）：重新整理頁面後靠它。
   4. **個人觀看連結的報名**（下線提示 cookie）：用連結指到的那筆報名存下的 `TeamLeadAttribution`。
@@ -446,15 +446,16 @@
 
 - **課程講師不同時不帶團隊名單（F1 審查 M1）**：付款通知會用 `formSubmissionId` 找這筆報名的 `TeamLeadAttribution` 建立團隊轉換，課程分潤（`upsertCourseCommissionAllocations`）發現團隊歸因的內容擁有者（F）與課程 policy 的 F 不同時會刻意丟錯，整筆付款事件回滾（錢收了卻記不進帳）。所以結帳時（漏斗與非漏斗都一樣），主商品的課程 policy 快照（`coursePolicySnapshot`，付款通知分潤只看它，order bump 不分潤）的 F 與這筆報名的團隊名單 F 不同時，metadata 不帶 `formSubmissionId`，`sourceLiveId` 照留（直播成效照算）。判斷綁目前 vendor，團隊名單與報名在同一次查詢讀出；`TeamLeadAttribution` 只在建立報名時寫入一次、之後不再改動，所以這份快照就是付款通知之後讀到的那一份（`registrationTeamLeadMatchesCourse`，`src/lib/checkout-registration-project.ts`）。代價：這筆購買不算該報名者的團隊名單轉換，「購買者限定」抽獎也不會因這筆購買取得資格；課程分潤改為沒有團隊歸因時的規則（課程講師全拿，除非有一致的團隊點擊歸因）。
 - **團隊點擊歸因也有同樣的不一致（既有問題，未在此修）**：買家點過團隊頁（`TeamClickAttribution` 的 F＝F1）後購買 F2 的課程，付款通知一樣會丟錯。這與報名無關，修正前後都會發生；點擊 id（`affiliateClickId`）同時用於推廣點擊轉換紀錄，不能像報名一樣在結帳端拿掉，要修需改付款通知的分潤規則或另存團隊點擊 id，需 owner 決定，列為後續工作。
-- **名單優先於點擊（現行優先順序，待 owner 確認）**：付款通知先找報名的團隊名單，找到就不看團隊點擊。報名 30 天內，買家**報名之後**又從另一位夥伴的團隊商品位點進來購買（P 以外的商品現在可以成交），團隊轉換仍歸給報名時的夥伴，而商家推廣佣金依點擊歸給點擊的夥伴。這是沒有專案的直播本來就有的順序，程式未改。直播間的商品按鈕跟著團隊轉換走報名時的夥伴（A21-09）。報名**之前**的點擊不再影響佣金（A22-04，見下）。
 
 **最後從誰的頁面報名就算誰的業績（A22-04，owner 2026-12-29）**：觀眾先點過下線甲的連結，之後在下線乙的推廣頁（或用乙的直播分享連結）報名，點擊、名單、成交與一般商品的推廣佣金都算乙。畫面上不提醒任何人。
 
 - **只有網址上的 `?ref=` 可以指到別人**：`resolveTeamFunnelAttribution` 以頁面自己的推廣者為準，只有 `ReferralResolution.source = "query"`（這次請求的網址或 Referer 帶的 `ref`）能改算另一位成員；歸因 cookie（`cookie`）與請求內容的推廣碼（`legacy`）指到別人時不理會，點擊紀錄也不記那位推廣者。
-- **報名就是最新的進場**：新報名有下線歸因、而這個瀏覽器的歸因 cookie 不是同一位下線與其推廣者時，`POST /api/form-submissions` 記一筆該下線的點擊、換上歸因 cookie，並把它寫成這筆報名的 `affiliateClickId`（來源成效因此也算該下線）。目前的點擊已是同一位時不重複記。
-- **結帳再確認一次**：買家的瀏覽器有已驗證的報名、訂單也帶這筆報名的團隊名單時，歸因 cookie 的點擊必須**晚於** `TeamLeadAttribution.attributedAt` 才算數；否則推廣佣金給報名的下線**目前綁定且啟用**、成員身分有效的推廣者（直播關閉推廣碼歸因時沒有），沒有就沒有人拿，不退回較早的點擊。涵蓋在另一台裝置驗證 Email 的情況。
-- **不變的規則**：報名之後又點了別人的連結，團隊轉換仍算報名的下線、推廣佣金算後來點的那位；沒有報名、直接購買的人算最後點的那位。
-- **重複報名**：同一個 Email 在同一張表單、同一場直播再報名，名單仍是第一次記下的下線（任何人都能用別人的 Email 送出表單，名單也是不可改的快照）；再次在**同一位**下線的頁面報名才算新的進場。
+- **報名就是最新的進場**：每次送出成功的報名有下線歸因時（新的或重複的 Email 都一樣，回應也一樣），`POST /api/form-submissions` 都讓**送出者自己的瀏覽器**改算該下線：目前的點擊不是同一位下線與其推廣者時記一筆該下線的點擊、換上歸因 cookie，並另設簽章的報名進場 cookie（`celebratedeal_registration_entry`，記下這次報名對應的點擊與伺服器時間，30 天）。這一步失敗只告警，報名照常成功。
+- **結帳時決定成交算誰**：買家的瀏覽器有已驗證的報名、訂單也帶這筆報名的團隊名單時，先看報名進場 cookie 是不是**晚於** `TeamLeadAttribution.attributedAt`、而且是另一位下線。是的話，最後報名的是那位下線：交易 metadata 凍結 `teamConversionClickId`，付款通知的團隊轉換與課程分潤照這筆點擊、不看名單（課程的講師不同時不採用，維持名單）。不是就用名單。付款通知不重新判斷。
+- **推廣佣金**：目前的點擊晚於最後一次報名才算那次點擊；否則給最後報名的那位下線**目前綁定且啟用**、成員身分有效的推廣者（直播關閉推廣碼歸因時沒有），沒有就沒有人拿，不退回較早的點擊。點擊本來就是同一位推廣者時保留在訂單上，付款後照常標記已轉換。涵蓋在另一台裝置驗證 Email 的情況。
+- **報名之後又點了別人的連結**：團隊轉換（與直播間的商品按鈕）仍算最後報名的下線，推廣佣金算後來點的那位，兩者可能不同人。沒有報名、直接購買的人算最後點的那位。
+- **同一個 Email 先在甲、後來在乙報名**：成交、課程分潤與佣金都算乙，但名單（`TeamLeadAttribution`）仍是第一次記下的甲，不改寫：任何人都能用別人的 Email 送出表單，名單也是不可改的快照。別人用同一個 Email 送出，只影響他自己的瀏覽器。這筆報名的來源（`affiliateClickId`）只有持有同一筆報名簽章 cookie 的瀏覽器才會改。
+- **來源成效**：報名的 `affiliateClickId` 只存有推廣者的點擊；下線沒有綁推廣者帳號時留空，報表照舊看 UTM。
 - 回歸：`src/lib/live-partner-entry.db.test.ts`。
 
 **報名的 UTM 連結參數**（來源成效報表的資料來源）：報名時瀏覽器把進站網址的 `utm_source`／`utm_medium`／`utm_campaign`／`utm_term`／`utm_content` 帶給 `/api/form-submissions`，伺服器寫入 `FormSubmission.attribution.utm = { source, medium?, campaign?, term?, content? }`，與 `customer-crm.ts` 讀取的格式相同；同一筆 `attribution` 仍保留 `landingPageId`（有效的已發布頁面才寫）與 `evidence: "client_reported"`。
@@ -472,11 +473,12 @@
 **哪些訂單不產生推廣佣金（A22-04，owner 2026-12-29）**：付款通知在建立推廣佣金之前，一律先經過 `excludeAffiliateCommission`（`src/lib/affiliate-commission-eligibility.ts`，同一個 Serializable 交易），凍結方案（`accrueMerchantAffiliatePlan`）與沒有凍結方案的舊結帳（`upsertAffiliateCommission`）兩條路徑共用。訂單、付款與結帳回應都照常，畫面不提醒。
 
 - **課程訂單**：訂單任一品項是課程（主商品或 order bump），或交易有 `coursePolicySnapshot`，就沒有推廣佣金；講師 + 學生 = 售價。含課程 order bump 的一般商品訂單也整筆沒有。結帳不再凍結課程的推廣比例；之前已凍結、還沒付款的交易同樣不產生。
-- **推廣者在付款前已停用**：以「這筆佣金付給誰的身分」為準。推廣佣金付給推廣者帳號，看 `Affiliate.isActive`；只離開團隊、推廣者帳號仍啟用時照付。課程的學生分潤付給團隊成員，看 `TeamMembership`（`ACTIVE`、`leftAt` 為 null）；只停用推廣者帳號、仍在團隊時，學生分潤照付。
+- **推廣者在付款前已停用**：以「這筆佣金付給誰的身分」為準。推廣佣金付給推廣者帳號，看 `Affiliate.isActive`；只離開團隊、推廣者帳號仍啟用時照付。課程的學生分潤付給團隊成員，看 `TeamMembership`（`ACTIVE`、`leftAt` 為 null）**和**他綁定的推廣者帳號：推廣者帳號被停用時學生分潤也不給，整筆算講師的；沒有綁定推廣者帳號的成員只看團隊身分。
 - **推廣者自己買**：訂單凍結的買家 Email（以 `CommerceOrder.automationCustomerKeyHash` 比對，去頭尾空白、不分大小寫，綁商家，不解密）等於推廣者的 `contactEmail`、入口授權成員或團隊成員的帳號 Email。沒有正規化的電話欄位可比；不做模糊比對。課程則是學生本人購買時整筆算講師的。
 - **判斷時點**：第一個處理成功的付款通知處理的當下（遲到的通知也一樣），結果寫進付款交易 `metadata.affiliateCommissionExclusion`（`promoter_inactive`／`self_purchase`；課程訂單由品項判斷，不寫）。之後重送、重新啟用推廣者或改 Email 都不會補發，也不會收回已成立的佣金。
 - **比例**：仍用結帳當下凍結的方案與比例（PAY-10）。
 - **成交件數**：不產生佣金的訂單不建 `MerchantAffiliateCalculation`、不增加 `MerchantAffiliateSalesCounter`（資料庫規定兩者必須一起寫），所以不影響之後的分級。點擊仍標記已轉換。
+- **沒有佣金或分潤的訂單收到拒付通知**：付款狀態不變、事件正常結案，提交後送一筆告警（`dispute_without_commission`）請財務核對，不再丟錯重試。
 - **已存在的佣金**（包含這項規則之前的課程推廣佣金）不動，退款與拒付照舊回沖；沒有佣金的訂單退款沒有東西可沖。
 - 回歸：`src/app/api/payments/checkout/route.affiliate-commission-rules.db.test.ts`、`src/lib/reconciliation.affiliate-commission.db.test.ts`。
 
@@ -527,7 +529,7 @@
 
 交易 metadata 有有效課程設定快照（`coursePolicySnapshot`）的付款成功時，付款通知在同一個 Serializable 交易內先選團隊歸因（`reconcileTeamConversionAttribution`），再建課程分潤（`upsertCourseCommissionAllocations`）。
 
-- **怎麼選**：依現有優先順序（報名的 lead attribution → 點擊的 click attribution）逐一看候選，都以 `vendorId` 查詢。只採用同時符合兩點的第一個候選：講師（`contentOwnerMembershipId`）等於結帳時凍結在交易 metadata 的 `coursePolicySnapshot` 講師（不讀商品目前的設定）；推廣者就是講師本人，或仍是該團隊 `ACTIVE`、`leftAt` 為 null 的成員。選到的推廣者就是買家本人時不建團隊轉換，也不改給下一個候選（A22-04）。
+- **怎麼選**：依優先順序（報名的 lead attribution → 點擊的 click attribution；結帳凍結了 `teamConversionClickId` 時，那筆報名的點擊取代 lead）逐一看候選，都以 `vendorId` 查詢。只採用同時符合兩點的第一個候選：講師（`contentOwnerMembershipId`）等於結帳時凍結在交易 metadata 的 `coursePolicySnapshot` 講師（不讀商品目前的設定）；推廣者就是講師本人，或仍是該團隊 `ACTIVE`、`leftAt` 為 null、綁定的推廣者帳號沒有停用（沒有綁定也可以）的成員。名單的推廣者已離隊或停用時會看下一個候選（報名後的點擊），都不符合才全歸講師。選到的推廣者就是買家本人時不建團隊轉換，也不改給下一個候選（A22-04）。
 - **都不符合（或推廣者自己買）**：不建團隊轉換（`TeamConversionAttribution`），課程收入全歸講師，付款、訂單與課程開通照常完成。以前這兩種情況會丟錯、整筆付款回滾，錢已收但交易停在待付款。
 - **代價**：買家點過講師 A 團隊的連結、之後買講師 B 的課，這筆不算任何推廣者的業績；推廣者在買家報名或點擊之後、付款之前離隊或被停用，就拿不到這筆分潤，也不會出現在團隊成效報表的轉換數。
 - **重送**：同一筆交易已有團隊轉換（先前已 commit）時，回傳原紀錄、不改寫，只核對它仍對得上 lead／click 原始紀錄（不看推廣者現在是否在隊），所以推廣者事後離隊不會讓重送失敗；對不上任何原始紀錄才視為資料錯誤丟錯（錯誤訊息列出與 lead、click 各自第一個不符的欄位）。已建立的分潤 snapshot 也照舊直接回傳。付款當下沒建團隊轉換、已建分潤的交易，之後再收到付款通知（即使通知編號不同、推廣者已重新加入團隊）也不會補建團隊轉換，分潤 snapshot 是最終結果。

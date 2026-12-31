@@ -43,7 +43,7 @@ import {
 import { createCommerceOrderForCheckout } from "@/lib/commerce-orders";
 import { registrationProjectForCheckoutProducts, registrationTeamLeadMatchesCourse } from "@/lib/checkout-registration-project";
 import { captureTrackingBrowserContext } from "@/lib/tracking-browser-context";
-import { registrationAffiliate } from "@/lib/live-partner-entry";
+import { newerRegistrationEntry, registrationAffiliate } from "@/lib/live-partner-entry";
 import { freezeMerchantAffiliateCheckout, MerchantAffiliatePolicyConflict, MerchantAffiliatePolicyDenied } from "@/lib/merchant-affiliate-policy-service";
 import { assertPostPurchaseCreditReplay, consumePostPurchaseCredit, postPurchaseCreditQuoteHash, postPurchaseRequestCookies,
   PostPurchaseUnavailableError, resolvePostPurchaseCreditQuote } from "@/lib/post-purchase-credit";
@@ -365,6 +365,8 @@ function checkoutTransactionMetadata(input: {
   coursePolicySnapshot: ReturnType<typeof coursePolicySnapshotFromProduct>;
   referralCode?: string;
   affiliateClickId?: string;
+  /** A22-04: the sale counts for this registration's click instead of the verified registration's lead. */
+  teamConversionClickId?: string;
   formSubmissionId?: string;
   /** Only assigned from a server-validated, verified registration. */
   sourceLiveId?: string;
@@ -387,6 +389,7 @@ function checkoutTransactionMetadata(input: {
     ...(input.coursePolicySnapshot ? { coursePolicySnapshot: input.coursePolicySnapshot } : {}),
     ...(input.referralCode ? { referralCode: input.referralCode } : {}),
     ...(input.affiliateClickId ? { affiliateClickId: input.affiliateClickId } : {}),
+    ...(input.teamConversionClickId ? { teamConversionClickId: input.teamConversionClickId } : {}),
     ...(input.formSubmissionId ? { formSubmissionId: input.formSubmissionId } : {}),
     ...(input.sourceLiveId ? { sourceLiveId: input.sourceLiveId } : {}),
     ...(input.voucherClaimId ? { voucherClaimId: input.voucherClaimId } : {}),
@@ -1117,7 +1120,8 @@ export async function POST(request: Request) {
   const formSubmissionId = attributedRegistration
     && registrationTeamLeadMatchesCourse(attributedRegistration.teamAttribution, { vendorId: parsed.data.vendorId, coursePolicySnapshot })
     ? attributedRegistration.id : undefined;
-  const affiliateAttribution = await attributionAfterRegistration(parsed.data.vendorId, clickAttribution, formSubmissionId ? attributedRegistration : null);
+  const newerRegistration = await newerRegistrationForCheckout(request, parsed.data.vendorId, attributedRegistration, coursePolicySnapshot);
+  const affiliateAttribution = await attributionAfterRegistration(clickAttribution, newerRegistration ?? leadRegistration(formSubmissionId ? attributedRegistration : null, parsed.data.vendorId));
   // Outside a Funnel the registration's project only books the order (F1): it
   // applies when every product in the order is linked to it, and is resolved in
   // the order transaction, never used as a product filter. The registration's
@@ -1152,6 +1156,7 @@ export async function POST(request: Request) {
     coursePolicySnapshot,
     referralCode,
     affiliateClickId: affiliateAttribution?.affiliateClickId,
+    teamConversionClickId: newerRegistration?.clickId,
     formSubmissionId,
     sourceLiveId,
     voucherClaimId: voucherClaim?.id,
@@ -1358,22 +1363,47 @@ async function affiliateAttributionFromRequest(request: Request, vendorId: strin
   };
 }
 
+type CheckoutRegistration = { vendorId: string; teamId: string; promoterMembershipId: string; attributedAt: Date; quotaPolicy: unknown; clickId?: string; affiliateId?: string | null };
+
+function leadRegistration(registration: Awaited<ReturnType<typeof verifiedLiveRegistrationFromRequest>>, vendorId: string): CheckoutRegistration | null {
+  const lead = registration?.teamAttribution;
+  return lead?.vendorId === vendorId ? { ...lead, quotaPolicy: registration?.live?.quotaPolicy } : null;
+}
+
+/**
+ * A22-04: a registration made in this browser after the verified one, through
+ * another downline. A course of another instructor keeps the verified lead:
+ * such a click could not split it (registrationTeamLeadMatchesCourse).
+ */
+async function newerRegistrationForCheckout(
+  request: Request,
+  vendorId: string,
+  registration: Awaited<ReturnType<typeof verifiedLiveRegistrationFromRequest>>,
+  coursePolicySnapshot: ReturnType<typeof coursePolicySnapshotFromProduct>,
+): Promise<(CheckoutRegistration & { clickId: string }) | null> {
+  const lead = leadRegistration(registration, vendorId);
+  const newer = lead ? await newerRegistrationEntry({ vendorId, cookieHeader: request.headers.get("cookie") }, lead) : null;
+  if (!newer || !registrationTeamLeadMatchesCourse(newer.record, { vendorId, coursePolicySnapshot })) return null;
+  return { ...newer.record, quotaPolicy: newer.quotaPolicy, clickId: newer.clickId, affiliateId: newer.affiliateId };
+}
+
 /**
  * A22-04: the page a buyer registered on is a newer entry than any link
  * clicked before it, so the promoter commission goes to the same downline as
- * the team sale (`formSubmissionId`), or to nobody. A click made after the
- * registration keeps the commission. Times are the server's own; at the same
- * time the registration wins (as in registrationClick).
+ * the team sale, or to nobody. A click made after the registration keeps the
+ * commission. Times are the server's own; at the same time the registration
+ * wins (as in registrationClick). A click of that very promoter stays on the
+ * order, which marks it as converted when it is paid.
  */
 async function attributionAfterRegistration(
-  vendorId: string,
   click: Awaited<ReturnType<typeof affiliateAttributionFromRequest>>,
-  registration: Awaited<ReturnType<typeof verifiedLiveRegistrationFromRequest>>,
+  registration: CheckoutRegistration | null,
 ): Promise<{ affiliateClickId?: string; referralCode?: string; affiliateId?: string } | null> {
-  const lead = registration?.teamAttribution;
-  if (!lead || lead.vendorId !== vendorId || (click && click.clickedAt > lead.attributedAt)) return click;
-  const affiliate = await registrationAffiliate(lead, registration?.live?.quotaPolicy);
-  return affiliate ? { referralCode: affiliate.code, affiliateId: affiliate.id } : null;
+  if (!registration || (click && click.clickedAt > registration.attributedAt)) return click;
+  const affiliate = await registrationAffiliate(registration, registration.quotaPolicy);
+  if (!affiliate) return null;
+  const ownClickId = click?.affiliateId === affiliate.id ? click.affiliateClickId : registration.affiliateId === affiliate.id ? registration.clickId : undefined;
+  return { referralCode: affiliate.code, affiliateId: affiliate.id, ...(ownClickId ? { affiliateClickId: ownClickId } : {}) };
 }
 
 function formSubmissionIdFromRequest(request: Request) {

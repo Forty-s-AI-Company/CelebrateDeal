@@ -9,6 +9,14 @@ export const ATTRIBUTION_COOKIE = "celebratedeal_attribution";
 export const VISITOR_COOKIE = "celebratedeal_visitor";
 export const ATTRIBUTION_TTL_SECONDS = 60 * 60 * 24 * 30;
 const ATTRIBUTION_COOKIE_VERSION = "ta1";
+/**
+ * A22-04: the click that stands for the newest registration made in this
+ * browser. Same signed content as the attribution cookie, under its own
+ * version, so neither can be used as the other. It names no registrant: it
+ * only moves sales of this very browser, whatever e-mail was typed in.
+ */
+export const REGISTRATION_ENTRY_COOKIE = "celebratedeal_registration_entry";
+const REGISTRATION_ENTRY_VERSION = "tr1";
 // Rotated after #485 (tier 3): the cookie lives 30 days, so the legacy key
 // still verifies until its hard stop in derived-key-purposes.ts.
 const ATTRIBUTION_COOKIE_KEY = DERIVED_KEY_ROTATIONS.teamFunnelAttributionCookie;
@@ -148,13 +156,22 @@ export function visitorIdFromRequest(request: Request) {
   return existing && /^[a-z0-9-]{20,100}$/i.test(existing) ? existing : randomUUID();
 }
 
-export function attributionCookieFromRequest(request: Request, now = Date.now()): AttributionCookie | null {
-  const raw = readCookie(request.headers.get("cookie"), ATTRIBUTION_COOKIE);
+export function attributionCookieFromRequest(request: Request, now = Date.now()) {
+  return signedClickFromRequest(request, ATTRIBUTION_COOKIE, ATTRIBUTION_COOKIE_VERSION, now);
+}
+
+/** `issuedAt` is the server's time of the registration. */
+export function registrationEntryFromRequest(request: Request, now = Date.now()) {
+  return signedClickFromRequest(request, REGISTRATION_ENTRY_COOKIE, REGISTRATION_ENTRY_VERSION, now);
+}
+
+function signedClickFromRequest(request: Request, cookieName: string, cookieVersion: string, now: number): AttributionCookie | null {
+  const raw = readCookie(request.headers.get("cookie"), cookieName);
   if (!raw || raw.length > MAX_ATTRIBUTION_COOKIE_LENGTH) return null;
   try {
     const [version, payload, suppliedSignature, extra] = raw.split(".");
     if (
-      version !== ATTRIBUTION_COOKIE_VERSION ||
+      version !== cookieVersion ||
       !payload ||
       !ATTRIBUTION_PAYLOAD_PATTERN.test(payload) ||
       !suppliedSignature ||
@@ -163,7 +180,7 @@ export function attributionCookieFromRequest(request: Request, now = Date.now())
     ) return null;
 
     // A legacy-key cookie is accepted only if its signed issuedAt predates the rotation.
-    if (!verifyWithRotation(ATTRIBUTION_COOKIE_KEY, attributionSignedValue(payload), suppliedSignature, new Date(now),
+    if (!verifyWithRotation(ATTRIBUTION_COOKIE_KEY, `${cookieVersion}.${payload}`, suppliedSignature, new Date(now),
       () => legacyAttributionIssuedBeforeRotation(payload))) return null;
 
     const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown;
@@ -194,9 +211,17 @@ export function hasNewerAttribution(request: Request, now = Date.now()) {
 }
 
 export function encodeAttributionCookie(value: AttributionCookie) {
+  return encodeSignedClick(value, ATTRIBUTION_COOKIE_VERSION);
+}
+
+export function encodeRegistrationEntryCookie(value: AttributionCookie) {
+  return encodeSignedClick(value, REGISTRATION_ENTRY_VERSION);
+}
+
+function encodeSignedClick(value: AttributionCookie, version: string) {
   if (!isAttributionCookie(value)) throw new Error("Invalid attribution cookie payload.");
   const payload = Buffer.from(JSON.stringify(value)).toString("base64url");
-  return `${ATTRIBUTION_COOKIE_VERSION}.${payload}.${signWithRotation(ATTRIBUTION_COOKIE_KEY, attributionSignedValue(payload))}`;
+  return `${version}.${payload}.${signWithRotation(ATTRIBUTION_COOKIE_KEY, `${version}.${payload}`)}`;
 }
 
 function legacyAttributionIssuedBeforeRotation(payload: string) {
@@ -206,10 +231,6 @@ function legacyAttributionIssuedBeforeRotation(payload: string) {
   } catch {
     return false;
   }
-}
-
-function attributionSignedValue(payload: string) {
-  return `${ATTRIBUTION_COOKIE_VERSION}.${payload}`;
 }
 
 function isAttributionCookie(value: unknown): value is AttributionCookie {
