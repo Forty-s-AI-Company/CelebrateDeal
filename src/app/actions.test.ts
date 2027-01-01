@@ -444,6 +444,7 @@ vi.mock("@/lib/db", () => ({
       create: mocks.courseCommissionLedgerEntryCreate,
     },
     coursePayout: {
+      groupBy: async () => [],
       findUnique: mocks.coursePayoutFindUnique,
       findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
       create: mocks.coursePayoutCreate,
@@ -739,7 +740,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.videoLock.unavailable = false;
   mocks.refundSettlementMonthKey.mockResolvedValue("2026-10");
-  mocks.assertSettlementLockable.mockResolvedValue(undefined);
+  mocks.assertSettlementLockable.mockResolvedValue({ courseShares: [], coursePromoterPayer: "platform" });
   mocks.settlementLockBillingError.mockResolvedValue(null);
   mocks.settlementInvoiceBasis.mockResolvedValue("no_plan");
   mocks.assertServerActionSecurity.mockResolvedValue(undefined);
@@ -970,6 +971,7 @@ beforeEach(() => {
       create: mocks.courseCommissionLedgerEntryCreate,
     },
     coursePayout: {
+      groupBy: async () => [],
       findUnique: mocks.coursePayoutFindUnique,
       findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
       create: mocks.coursePayoutCreate,
@@ -6122,6 +6124,7 @@ describe("refundPaymentTransactionAction", () => {
           create: mocks.courseCommissionLedgerEntryCreate,
         },
         coursePayout: {
+          groupBy: async () => [],
           findUnique: mocks.coursePayoutFindUnique,
           findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
           create: mocks.coursePayoutCreate,
@@ -6412,6 +6415,7 @@ describe("refundPaymentTransactionAction", () => {
           create: mocks.courseCommissionLedgerEntryCreate,
         },
         coursePayout: {
+          groupBy: async () => [],
           findUnique: mocks.coursePayoutFindUnique,
           findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
           create: mocks.coursePayoutCreate,
@@ -6501,6 +6505,7 @@ describe("refundPaymentTransactionAction", () => {
           create: mocks.courseCommissionLedgerEntryCreate,
         },
         coursePayout: {
+          groupBy: async () => [],
           findUnique: mocks.coursePayoutFindUnique,
           findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
           create: mocks.coursePayoutCreate,
@@ -7014,6 +7019,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,
@@ -7066,6 +7072,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,
@@ -7159,6 +7166,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         aggregate: mocks.courseCommissionLedgerEntryAggregate, findUnique: mocks.courseCommissionLedgerEntryFindUnique, create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique, findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate, updateMany: mocks.coursePayoutUpdateMany,
       },
@@ -7223,6 +7231,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,
@@ -7313,6 +7322,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,

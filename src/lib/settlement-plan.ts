@@ -57,6 +57,11 @@ export function platformCollects(plan: { paymentMode: string } | null) {
   return plan === null || plan.paymentMode === "platform";
 }
 
+/** A22-06: who pays the students' course shares accrued in the month: whoever collected the money. */
+export function courseSharePayerOf(plan: { paymentMode: string } | null) {
+  return platformCollects(plan) ? "platform" as const : "merchant" as const;
+}
+
 /**
  * `settlementMonthPlan(...)?.paymentMode` as SQL, for reads over many
  * settlements: null when no plan covered the month. `monthKey` is a `YYYY-MM`

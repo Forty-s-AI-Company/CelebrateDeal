@@ -2,7 +2,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
-import { SETTLEMENT_MONTH_SQL } from "@/lib/settlement-month-sql";
+import { SETTLEMENT_MONTH_SQL } from "@/lib/settlement-month-key-sql";
 import { platformCollectsSql } from "@/lib/settlement-plan";
 
 /**
@@ -38,7 +38,7 @@ type RawDb = Pick<PrismaClient, "$queryRaw">;
 const ENTRY_MONTH_SQL = Prisma.sql`COALESCE(e."settlementMonthKey", ${SETTLEMENT_MONTH_SQL})`;
 
 /** The month allocation `a` of payment `p` was accrued in. */
-const ACCRUAL_MONTH_SQL = Prisma.sql`COALESCE((
+export const ACCRUAL_MONTH_SQL = Prisma.sql`COALESCE((
     SELECT accrual."settlementMonthKey" FROM "CourseCommissionLedgerEntry" accrual
     WHERE accrual."vendorId" = a."vendorId" AND accrual."courseCommissionAllocationId" = a."id"
       AND accrual."entryType" = 'accrual' AND a."recipientRole" = 'promoter'
@@ -52,6 +52,13 @@ function payerSql(vendorId: Prisma.Sql, accrualMonth: Prisma.Sql) {
       WHERE s."vendorId" = ${vendorId} AND s."monthKey" = ${accrualMonth} AND s."lockedAt" IS NOT NULL
     ), CASE WHEN ${platformCollectsSql(vendorId, accrualMonth)} THEN 'platform' ELSE 'merchant' END)`;
 }
+
+/**
+ * Allocation `a` of payment `p` is a student's share that the platform pays
+ * (review MINOR-2/3): every reader that must leave merchant-paid shares out
+ * uses this, never its own condition.
+ */
+export const PLATFORM_PAID_PROMOTER_SQL = Prisma.sql`(a."recipientRole" = 'promoter' AND ${payerSql(Prisma.sql`a."vendorId"`, ACCRUAL_MONTH_SQL)} = 'platform')`;
 
 /** What the month adds up to per recipient, role and payer. One grouped read, whatever the number of sales. */
 export async function readCourseSharesOfMonth(

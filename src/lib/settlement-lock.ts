@@ -4,7 +4,7 @@ import { commissionLedgerPayableStates } from "@/lib/affiliate-commission-accoun
 import { moveLateAffiliateCommissions } from "@/lib/affiliate-commission-period";
 import { monthRange } from "@/lib/billing";
 import { invoiceBasisIsBilled, invoiceIdOfBasis, settlementInvoiceBasis } from "@/lib/billing-cycle";
-import { CoursePayoutMutationConflict, syncCoursePayoutsForSettlement } from "@/lib/course-payout-accounting";
+import { CoursePayoutMutationConflict, createCoursePayoutsForLockedMonth } from "@/lib/course-payout-accounting";
 import { isRetryableTransactionConflict, isTransientDbBusy } from "@/lib/serializable-retry";
 import { closePendingAdjustmentsOnLock } from "@/lib/settlement-adjustment";
 import { assertSettlementLockable } from "@/lib/settlement-period";
@@ -134,7 +134,7 @@ export async function lockSettlement(
     // A21-16: a stream usage difference found since the draft would freeze a wrong usage fee.
     if (invoiceBasisIsBilled(input.invoiceBasis)) await assertSettlementStreamUsage(tx, settlement, invoiceIdOfBasis(input.invoiceBasis));
     // F-039: refunds or carries booked after the calculation need a regeneration; A9-01: open oversold refunds block.
-    await assertSettlementLockable(tx, locked);
+    const { courseShares, coursePromoterPayer } = await assertSettlementLockable(tx, locked);
     // F-049 (review m-4): a pending large adjustment can no longer be approved.
     await closePendingAdjustmentsOnLock(tx, { settlement: locked, actor: { id: actor.id, label: actor.role }, now: lockedAt });
     await tx.affiliateCommission.updateMany({
@@ -142,10 +142,9 @@ export async function lockSettlement(
       data: { status: "locked", settledAt: lockedAt },
     });
     await createAffiliatePayouts(tx, vendorId, monthKey);
-    // Course F/G payables are a separate merchant-owned read model. They
-    // are grouped by recipient membership and original transaction month;
-    // this never implies a bank/KYC/tax check or an external payment.
-    await syncCoursePayoutsForSettlement(tx, { vendorId, monthKey, ...monthRange(monthKey) });
+    // A22-06: exactly the course shares the settlement was checked against, so what the
+    // merchant payout withheld is what the platform owes the students. No money moves here.
+    await createCoursePayoutsForLockedMonth(tx, { vendorId, monthKey, ...monthRange(monthKey), shares: courseShares, monthPayer: coursePromoterPayer });
     return locked;
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: SETTLEMENT_LOCK_TIMEOUT_MS });
 }

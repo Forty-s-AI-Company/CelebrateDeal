@@ -1,25 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  reconcileCoursePayoutForAllocation,
-  summarizeCoursePayoutReferences,
-  syncCoursePayoutsForSettlement,
-} from "@/lib/course-payout-accounting";
+import { createCoursePayoutsForLockedMonth, summarizeCoursePayoutReferences } from "@/lib/course-payout-accounting";
+import type { CourseShareGroup } from "@/lib/course-share-month";
 
 const db = {
-  courseCommissionAllocation: {
-    findMany: vi.fn(),
-    findUnique: vi.fn(),
-  },
-  courseCommissionLedgerEntry: {
-    groupBy: vi.fn(),
-  },
-  coursePayout: {
-    findMany: vi.fn(),
-    findFirst: vi.fn(),
-    findUniqueOrThrow: vi.fn(),
-    createMany: vi.fn(),
-    updateMany: vi.fn(),
-  },
+  courseCommissionAllocation: { findMany: vi.fn() },
+  coursePayout: { groupBy: vi.fn(), createMany: vi.fn() },
 };
 
 const period = {
@@ -27,6 +12,7 @@ const period = {
   monthKey: "2026-07",
   start: new Date("2026-07-01T00:00:00.000Z"),
   end: new Date("2026-08-01T00:00:00.000Z"),
+  monthPayer: "platform" as const,
 };
 
 function allocationReference(id: string, transactionId: string, grossAmountCents: number, netAmountCents: number) {
@@ -42,100 +28,52 @@ function allocationReference(id: string, transactionId: string, grossAmountCents
   };
 }
 
+const teacher = (amountCents: number, recipientMembershipId = "teacher"): CourseShareGroup => ({ recipientMembershipId, recipientRole: "content_owner", payer: "settlement", amountCents });
+const student = (amountCents: number, payer: "platform" | "merchant" = "platform", recipientMembershipId = "student"): CourseShareGroup => ({ recipientMembershipId, recipientRole: "promoter", payer, amountCents });
+
 beforeEach(() => {
   vi.clearAllMocks();
-  db.coursePayout.findFirst.mockResolvedValue(null);
-  db.coursePayout.findUniqueOrThrow.mockResolvedValue({ id: "course-payout-1" });
-  db.coursePayout.findMany.mockResolvedValue([]);
+  db.courseCommissionAllocation.findMany.mockResolvedValue([
+    { recipientMembershipId: "teacher", recipientRole: "content_owner", ...allocationReference("allocation-1", "transaction-1", 10_000, 9_500) },
+    { recipientMembershipId: "student", recipientRole: "promoter", ...allocationReference("allocation-2", "transaction-1", 10_000, 9_500) },
+    { recipientMembershipId: "teacher", recipientRole: "content_owner", ...allocationReference("allocation-3", "transaction-2", 5_000, 4_700) },
+  ]);
+  db.coursePayout.groupBy.mockResolvedValue([]);
   db.coursePayout.createMany.mockResolvedValue({ count: 1 });
-  db.coursePayout.updateMany.mockResolvedValue({ count: 1 });
 });
 
-describe("syncCoursePayoutsForSettlement", () => {
-  it("groups immutable allocation ledger balances by recipient and creates pending read models", async () => {
-    db.courseCommissionAllocation.findMany.mockResolvedValueOnce([
-      { recipientMembershipId: "membership-f", ...allocationReference("allocation-f1", "transaction-1", 10_000, 9_500) },
-      { recipientMembershipId: "membership-g", ...allocationReference("allocation-g1", "transaction-1", 10_000, 9_500) },
-      { recipientMembershipId: "membership-f", ...allocationReference("allocation-f2", "transaction-2", 5_000, 4_700) },
-      { recipientMembershipId: "membership-zero", ...allocationReference("allocation-zero", "transaction-3", 1_000, 900) },
-    ]);
-    db.courseCommissionLedgerEntry.groupBy.mockResolvedValueOnce([
-      { courseCommissionAllocationId: "allocation-f1", _sum: { amountCents: 8_000 } },
-      { courseCommissionAllocationId: "allocation-f2", _sum: { amountCents: 4_000 } },
-      { courseCommissionAllocationId: "allocation-g1", _sum: { amountCents: 2_000 } },
-      { courseCommissionAllocationId: "allocation-zero", _sum: { amountCents: 0 } },
-    ]);
+describe("createCoursePayoutsForLockedMonth (A22-06)", () => {
+  it("creates one pending row per recipient, role and payer from the locked month's shares", async () => {
+    await createCoursePayoutsForLockedMonth(db as never, { ...period, shares: [teacher(13_000), teacher(0, "teacher-refunded"), student(2_000), student(-300, "merchant")] });
 
-    await syncCoursePayoutsForSettlement(db as never, period);
-
-    const payout = (recipientMembershipId: string, amountCents: number, grossSalesAmountCents: number, netReferenceAmountCents: number) => ({
-      vendorId: "vendor-1", recipientMembershipId, monthKey: "2026-07", commissionAmountCents: amountCents, adjustmentAmountCents: 0,
-      finalAmountCents: amountCents, grossSalesAmountCents, netReferenceAmountCents, status: "pending",
-    });
+    const row = { vendorId: "vendor-1", monthKey: "2026-07", status: "pending", adjustmentAmountCents: 0 };
     expect(db.coursePayout.createMany).toHaveBeenCalledExactlyOnceWith({
-      data: [payout("membership-f", 12_000, 15_000, 14_200), payout("membership-g", 2_000, 10_000, 9_500)],
+      data: [
+        { ...row, recipientMembershipId: "teacher", recipientRole: "content_owner", payer: "settlement", commissionAmountCents: 13_000, finalAmountCents: 13_000, grossSalesAmountCents: 15_000, netReferenceAmountCents: 14_200 },
+        { ...row, recipientMembershipId: "student", recipientRole: "promoter", payer: "platform", commissionAmountCents: 2_000, finalAmountCents: 2_000, grossSalesAmountCents: 10_000, netReferenceAmountCents: 9_500 },
+        // Refunds of an older month that the merchant paid: no sales of this month.
+        { ...row, recipientMembershipId: "student", recipientRole: "promoter", payer: "merchant", commissionAmountCents: -300, finalAmountCents: -300, grossSalesAmountCents: 0, netReferenceAmountCents: 0 },
+      ],
     });
-    // Every read is bound to the vendor and covers all recipients at once.
     expect(db.courseCommissionAllocation.findMany).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ where: expect.objectContaining({ vendorId: "vendor-1" }) }));
-    expect(db.courseCommissionLedgerEntry.groupBy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      where: { vendorId: "vendor-1", courseCommissionAllocationId: { in: ["allocation-f1", "allocation-g1", "allocation-f2", "allocation-zero"] } },
+    expect(db.coursePayout.groupBy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      where: { vendorId: "vendor-1", recipientRole: "promoter", payer: "platform", status: "void", voidSettlementMonthKey: "2026-07" },
     }));
-    expect(db.coursePayout.findMany).toHaveBeenCalledExactlyOnceWith({ where: { vendorId: "vendor-1", monthKey: "2026-07" } });
   });
 
-  it("refreshes a payout that is still pending instead of creating another", async () => {
-    db.courseCommissionAllocation.findMany.mockResolvedValueOnce([{ recipientMembershipId: "membership-f", ...allocationReference("allocation-f", "transaction-f", 10_000, 9_500) }]);
-    db.courseCommissionLedgerEntry.groupBy.mockResolvedValue([{ courseCommissionAllocationId: "allocation-f", _sum: { amountCents: 9_000 } }]);
-    db.coursePayout.findMany.mockResolvedValue([{ id: "course-payout-1", recipientMembershipId: "membership-f", status: "pending", finalAmountCents: 8_000 }]);
+  it("puts back what a void already took from the student, so its reversal counts once", async () => {
+    db.coursePayout.groupBy.mockResolvedValue([{ recipientMembershipId: "student", _sum: { finalAmountCents: 5_000 } }]);
+    await createCoursePayoutsForLockedMonth(db as never, { ...period, shares: [student(-4_000)] });
+    expect(db.coursePayout.createMany).toHaveBeenCalledExactlyOnceWith({ data: [expect.objectContaining({ commissionAmountCents: -4_000, adjustmentAmountCents: 5_000, finalAmountCents: 1_000 })] });
 
-    await syncCoursePayoutsForSettlement(db as never, period);
+    // A void without its reversal in this month's ledger would pay the student and the merchant.
+    await expect(createCoursePayoutsForLockedMonth(db as never, { ...period, shares: [teacher(1_000)] })).rejects.toThrow("沒有沖回紀錄");
+  });
 
-    expect(db.coursePayout.updateMany).toHaveBeenCalledExactlyOnceWith({
-      where: { id: "course-payout-1", vendorId: "vendor-1", status: "pending" }, data: expect.objectContaining({ finalAmountCents: 9_000 }),
-    });
+  it("writes nothing for a month without course shares", async () => {
+    await createCoursePayoutsForLockedMonth(db as never, { ...period, shares: [] });
+    expect(db.courseCommissionAllocation.findMany).not.toHaveBeenCalled();
     expect(db.coursePayout.createMany).not.toHaveBeenCalled();
-    db.courseCommissionAllocation.findMany.mockResolvedValueOnce([{ recipientMembershipId: "membership-f", ...allocationReference("allocation-f", "transaction-f", 10_000, 9_500) }]);
-    db.coursePayout.updateMany.mockResolvedValueOnce({ count: 0 });
-    await expect(syncCoursePayoutsForSettlement(db as never, period)).rejects.toThrow("已被其他交易變更");
-  });
-
-  it("fails closed when an existing paid payout would change amount", async () => {
-    db.courseCommissionAllocation.findMany.mockResolvedValueOnce([{ recipientMembershipId: "membership-f", ...allocationReference("allocation-f", "transaction-f", 10_000, 9_500) }]);
-    db.courseCommissionLedgerEntry.groupBy.mockResolvedValue([{ courseCommissionAllocationId: "allocation-f", _sum: { amountCents: 9_000 } }]);
-    db.coursePayout.findMany.mockResolvedValue([{ recipientMembershipId: "membership-f", status: "paid", finalAmountCents: 8_000 }]);
-
-    await expect(syncCoursePayoutsForSettlement(db as never, period)).rejects.toThrow("不可被重算");
-    expect(db.coursePayout.updateMany).not.toHaveBeenCalled();
-    expect(db.coursePayout.createMany).not.toHaveBeenCalled();
-  });
-});
-
-describe("reconcileCoursePayoutForAllocation", () => {
-  it("updates only an existing pending payout after a refund ledger change", async () => {
-    db.courseCommissionAllocation.findUnique.mockResolvedValue({ recipientMembershipId: "membership-f" });
-    db.coursePayout.findFirst.mockResolvedValue({ id: "course-payout-1", status: "pending" });
-    db.courseCommissionAllocation.findMany.mockResolvedValue([{ recipientMembershipId: "membership-f", ...allocationReference("allocation-f", "transaction-f", 10_000, 9_500) }]);
-    db.courseCommissionLedgerEntry.groupBy.mockResolvedValue([{ courseCommissionAllocationId: "allocation-f", _sum: { amountCents: 6_000 } }]);
-    db.coursePayout.findUniqueOrThrow.mockResolvedValue({ id: "course-payout-1", finalAmountCents: 6_000 });
-
-    await reconcileCoursePayoutForAllocation(db as never, {
-      vendorId: "vendor-1",
-      allocationId: "allocation-f",
-      monthKey: "2026-07",
-      start: period.start,
-      end: period.end,
-    });
-
-    expect(db.coursePayout.updateMany).toHaveBeenCalledWith({
-      where: { id: "course-payout-1", vendorId: "vendor-1", status: "pending" },
-      data: {
-        commissionAmountCents: 6_000,
-        adjustmentAmountCents: 0,
-        finalAmountCents: 6_000,
-        grossSalesAmountCents: 10_000,
-        netReferenceAmountCents: 9_500,
-      },
-    });
   });
 });
 

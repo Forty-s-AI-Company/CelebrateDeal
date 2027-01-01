@@ -88,6 +88,8 @@ const calculation = {
   payoutableAmountCents: 8_000,
   refundAmountCents: 0,
   carriedInCents: 0,
+  coursePromoterShareCents: 700,
+  coursePromoterPayer: "platform",
 };
 
 const settlement = {

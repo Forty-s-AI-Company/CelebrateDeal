@@ -1,7 +1,6 @@
 import { Prisma, type CoursePayout, type PrismaClient } from "@prisma/client";
 
-import { readOpenPromoterShares } from "@/lib/course-share-month";
-import { SETTLEMENT_MONTH_SQL } from "@/lib/settlement-month-sql";
+import { ACCRUAL_MONTH_SQL, PLATFORM_PAID_PROMOTER_SQL, readOpenPromoterShares } from "@/lib/course-share-month";
 
 /** The platform transfers a student's shares once they reach NT$500; less stays for a later month. */
 export const COURSE_PROMOTER_MIN_PAYOUT_CENTS = 50_000;
@@ -51,14 +50,17 @@ export async function openVoidCredits(db: Pick<BalanceDb, "coursePayout" | "sett
   return credits;
 }
 
-/** Memberships with an undecided chargeback on a sale of one of their unpaid months, while something of that share is left. */
+/**
+ * Memberships with an undecided chargeback on a share the platform pays, of one of their unpaid months, while something of
+ * that share is left. A share the merchant pays never holds the platform's transfer (review MINOR-3).
+ */
 async function membershipsWithOpenDispute(db: Pick<BalanceDb, "$queryRaw">, membershipIds: readonly string[]) {
   const rows = await db.$queryRaw<Array<{ recipientMembershipId: string }>>`
     SELECT DISTINCT a."recipientMembershipId"
     FROM "CourseCommissionAllocation" a
     JOIN "PaymentTransaction" p ON p."vendorId" = a."vendorId" AND p."id" = a."paymentTransactionId"
     JOIN "CourseCommissionLedgerEntry" opened ON opened."vendorId" = a."vendorId" AND opened."courseCommissionAllocationId" = a."id" AND opened."entryType" = 'dispute_opened'
-    WHERE a."recipientRole" = 'promoter' AND a."recipientMembershipId" IN (${Prisma.join([...membershipIds])})
+    WHERE ${PLATFORM_PAID_PROMOTER_SQL} AND a."recipientMembershipId" IN (${Prisma.join([...membershipIds])})
       AND NOT EXISTS (
         SELECT 1 FROM "CourseCommissionLedgerEntry" ended
         WHERE ended."vendorId" = a."vendorId" AND ended."courseCommissionAllocationId" = a."id"
@@ -68,11 +70,7 @@ async function membershipsWithOpenDispute(db: Pick<BalanceDb, "$queryRaw">, memb
         SELECT 1 FROM "CoursePayout" unpaid
         WHERE unpaid."vendorId" = a."vendorId" AND unpaid."recipientMembershipId" = a."recipientMembershipId"
           AND unpaid."recipientRole" = 'promoter' AND unpaid."payer" = 'platform' AND unpaid."status" = 'pending'
-          AND unpaid."monthKey" = COALESCE((
-            SELECT accrual."settlementMonthKey" FROM "CourseCommissionLedgerEntry" accrual
-            WHERE accrual."vendorId" = a."vendorId" AND accrual."courseCommissionAllocationId" = a."id" AND accrual."entryType" = 'accrual'
-            ORDER BY accrual."createdAt", accrual."id" LIMIT 1
-          ), ${SETTLEMENT_MONTH_SQL})
+          AND unpaid."monthKey" = ${ACCRUAL_MONTH_SQL}
       )
       AND (SELECT sum(e."amountCents") FROM "CourseCommissionLedgerEntry" e WHERE e."vendorId" = a."vendorId" AND e."courseCommissionAllocationId" = a."id") <> 0
   `;
@@ -103,7 +101,7 @@ export async function readPromoterBalances(db: BalanceDb, membershipIds?: readon
     const unpaidCents = payouts.reduce((sum, payout) => sum + payout.finalAmountCents, 0);
     const reversedCents = open.reduce((sum, share) => (share.recipientMembershipId === membershipId && share.payer === "platform" ? sum + share.reversedCents : sum), 0);
     const openDeductionCents = Math.min(0, reversedCents + (credits.get(membershipId) ?? 0));
-    const reachesMinimum = Math.min(unpaidCents, unpaidCents + openDeductionCents) >= COURSE_PROMOTER_MIN_PAYOUT_CENTS;
+    const reachesMinimum = unpaidCents + openDeductionCents >= COURSE_PROMOTER_MIN_PAYOUT_CENTS;
     return {
       vendorId: payouts[0]!.vendorId, membershipId, payouts, unpaidCents, openDeductionCents,
       state: !reachesMinimum ? "accumulating" : disputed.has(membershipId) ? "dispute_open" : "payable",

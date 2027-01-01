@@ -65,7 +65,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     const t = await createCourseTenant(db, {});
     await share(t, { day: "2026-07-10", amountCents: 90_000, membershipId: t.teacher.id, role: "content_owner" });
     await expect(earnings(t, {}, t.teacher.vendorMemberId)).resolves.toEqual({
-      totals: { pendingConfirmationCents: 0, payableCents: 0, accumulatingCents: 0, paidByMerchantCents: 0, paidCents: 0, lifetimeCents: 0 },
+      totals: { pendingConfirmationCents: 0, payableCents: 0, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 0, paidCents: 0, lifetimeCents: 0 },
       minimumPayoutCents: 50_000, items: [], page: 1, pageSize: 20, itemCount: 0, pageCount: 1,
     });
   });
@@ -84,7 +84,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
 
     const result = await earnings(t);
     expect(result.totals).toEqual({
-      pendingConfirmationCents: 18_000, payableCents: 60_000, accumulatingCents: 0, paidByMerchantCents: 0, paidCents: 70_000, lifetimeCents: 148_000,
+      pendingConfirmationCents: 18_000, payableCents: 60_000, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 0, paidCents: 70_000, lifetimeCents: 148_000,
     });
     expect(result.totals.lifetimeCents).toBe(await ledgerTotal(t));
     expect(statuses(result)).toEqual(["pending_confirmation", "pending_confirmation", "payable", "paid"]);
@@ -108,7 +108,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     await share(refunded, { day: "2026-07-10", amountCents: 50_000, entries: [{ entryType: "refund", amountCents: -1, month: AUGUST }] });
     await lockedMonth(refunded, JULY);
     await payout(refunded, JULY, 50_000);
-    await expect(earnings(refunded)).resolves.toMatchObject({ totals: { payableCents: 0, accumulatingCents: 50_000, pendingConfirmationCents: -1, lifetimeCents: 49_999 } });
+    await expect(earnings(refunded)).resolves.toMatchObject({ totals: { payableCents: 0, accumulatingCents: 50_000, disputeHeldCents: 0, pendingConfirmationCents: -1, lifetimeCents: 49_999 } });
 
     const disputed = await createCourseTenant(db, {});
     const opened: Entry = { entryType: "dispute_opened", amountCents: 0, disputeCaseId: "case-1" };
@@ -116,14 +116,15 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     await lockedMonth(disputed, JULY);
     await payout(disputed, JULY, 80_000);
     const held = await earnings(disputed);
-    expect(held.totals).toMatchObject({ payableCents: 0, accumulatingCents: 80_000 });
+    // A22-07 review MINOR-1: held for a chargeback is not the same as waiting for the minimum.
+    expect(held.totals).toMatchObject({ payableCents: 0, accumulatingCents: 0, disputeHeldCents: 80_000, lifetimeCents: 80_000 });
     expect(statuses(held)).toEqual(["dispute_open"]);
 
     const released = await createCourseTenant(db, {});
     await share(released, { day: "2026-07-10", amountCents: 80_000, entries: [opened, { ...opened, entryType: "dispute_released" }] });
     await lockedMonth(released, JULY);
     await payout(released, JULY, 80_000);
-    await expect(earnings(released)).resolves.toMatchObject({ totals: { payableCents: 80_000, accumulatingCents: 0 } });
+    await expect(earnings(released)).resolves.toMatchObject({ totals: { payableCents: 80_000, accumulatingCents: 0, disputeHeldCents: 0 } });
   });
 
   it("keeps byo months, full refunds and voided payouts apart", async () => {
@@ -137,7 +138,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     await payout(t, JULY, 60_000, { status: "void", voidSettlementMonthKey: AUGUST });
     const result = await earnings(t);
     // The voided 60,000 is gone at once, before August is locked.
-    expect(result.totals).toEqual({ pendingConfirmationCents: 0, payableCents: 0, accumulatingCents: 0, paidByMerchantCents: 30_000, paidCents: 0, lifetimeCents: 30_000 });
+    expect(result.totals).toEqual({ pendingConfirmationCents: 0, payableCents: 0, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 30_000, paidCents: 0, lifetimeCents: 30_000 });
     expect(result.totals.lifetimeCents).toBe(await ledgerTotal(t));
     expect(statuses(result)).toEqual(["refunded", "void", "paid_by_merchant"]);
   });

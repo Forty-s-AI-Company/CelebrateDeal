@@ -505,7 +505,7 @@ async function upsertAffiliateCommission(
   return saved;
 }
 
-type CourseCommissionDb = Pick<Prisma.TransactionClient, "courseCommissionAllocation" | "courseCommissionLedgerEntry" | "product" | "teamMembership" | "teamConversionAttribution">;
+type CourseCommissionDb = Pick<Prisma.TransactionClient, "courseCommissionAllocation" | "courseCommissionLedgerEntry" | "product" | "settlement" | "teamMembership" | "teamConversionAttribution">;
 
 async function upsertCourseCommissionAllocations(
   db: CourseCommissionDb,

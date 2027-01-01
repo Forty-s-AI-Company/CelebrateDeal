@@ -47,11 +47,13 @@ export type CourseEarnings = {
     /** Months that are not locked yet, after their refunds. Can be negative. */
     pendingConfirmationCents: number;
     payableCents: number;
-    /** Locked and not paid, below the minimum or waiting for a chargeback. Can be negative. */
+    /** Locked and not paid, below the minimum (after the refunds already known). Can be negative. */
     accumulatingCents: number;
+    /** Locked and enough to transfer, but held until an open chargeback is decided. */
+    disputeHeldCents: number;
     paidByMerchantCents: number;
     paidCents: number;
-    /** Everything earned so far, after refunds and voids: the sum of the five above. */
+    /** Everything earned so far, after refunds and voids: the sum of the six above. */
     lifetimeCents: number;
   };
   minimumPayoutCents: number;
@@ -99,7 +101,8 @@ export async function readCourseEarnings(
   const sum = (values: Iterable<number>) => [...values].reduce((total, value) => total + value, 0);
   const pendingConfirmationCents = sum(open.map((share) => share.amountCents)) + sum(credits.values());
   const payableCents = sum(balances.filter((balance) => balance.state === "payable").map((balance) => balance.unpaidCents));
-  const accumulatingCents = sum(balances.filter((balance) => balance.state !== "payable").map((balance) => balance.unpaidCents));
+  const accumulatingCents = sum(balances.filter((balance) => balance.state === "accumulating").map((balance) => balance.unpaidCents));
+  const disputeHeldCents = sum(balances.filter((balance) => balance.state === "dispute_open").map((balance) => balance.unpaidCents));
   const paidByMerchantCents = sum(payouts.filter((payout) => payout.payer === "merchant").map((payout) => payout.finalAmountCents));
   const paidCents = sum(payouts.filter((payout) => payout.status === "paid").map((payout) => payout.finalAmountCents));
 
@@ -127,8 +130,8 @@ export async function readCourseEarnings(
 
   return {
     totals: {
-      pendingConfirmationCents, payableCents, accumulatingCents, paidByMerchantCents, paidCents,
-      lifetimeCents: pendingConfirmationCents + payableCents + accumulatingCents + paidByMerchantCents + paidCents,
+      pendingConfirmationCents, payableCents, accumulatingCents, disputeHeldCents, paidByMerchantCents, paidCents,
+      lifetimeCents: pendingConfirmationCents + payableCents + accumulatingCents + disputeHeldCents + paidByMerchantCents + paidCents,
     },
     minimumPayoutCents: COURSE_PROMOTER_MIN_PAYOUT_CENTS,
     items: allocations.map((allocation) => {
