@@ -444,6 +444,7 @@ vi.mock("@/lib/db", () => ({
       create: mocks.courseCommissionLedgerEntryCreate,
     },
     coursePayout: {
+      groupBy: async () => [],
       findUnique: mocks.coursePayoutFindUnique,
       findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
       create: mocks.coursePayoutCreate,
@@ -739,7 +740,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.videoLock.unavailable = false;
   mocks.refundSettlementMonthKey.mockResolvedValue("2026-10");
-  mocks.assertSettlementLockable.mockResolvedValue(undefined);
+  mocks.assertSettlementLockable.mockResolvedValue({ courseShares: [], coursePromoterPayer: "platform" });
   mocks.settlementLockBillingError.mockResolvedValue(null);
   mocks.settlementInvoiceBasis.mockResolvedValue("no_plan");
   mocks.assertServerActionSecurity.mockResolvedValue(undefined);
@@ -970,6 +971,7 @@ beforeEach(() => {
       create: mocks.courseCommissionLedgerEntryCreate,
     },
     coursePayout: {
+      groupBy: async () => [],
       findUnique: mocks.coursePayoutFindUnique,
       findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
       create: mocks.coursePayoutCreate,
@@ -1504,6 +1506,23 @@ describe("upsertAffiliateAction", () => {
         commissionRateBps: 10_000,
       }),
     });
+  });
+
+  it.each([
+    ["active", { isActive: true }, false, "redirect:/affiliates?deactivated=affiliate-1"],
+    ["active", { isActive: true }, true, "redirect:/affiliates"],
+    ["already inactive", { isActive: false }, false, "redirect:/affiliates"],
+  ])("from %s: opens the deactivation dialog only for a save that switches the partner off", async (_state, before, isActive, expected) => {
+    mocks.requireVendor.mockResolvedValue({ id: "vendor-1" });
+    mocks.affiliateFindFirst.mockResolvedValue(before);
+    const formData = affiliateFormData("1000");
+    formData.set("id", "affiliate-1");
+    if (!isActive) formData.delete("isActive");
+
+    await expect(upsertAffiliateAction(formData)).rejects.toThrow(new RegExp(`^${expected.replace("?", "\\?")}$`, "u"));
+
+    expect(mocks.affiliateFindFirst).toHaveBeenCalledWith({ where: { id: "affiliate-1", vendorId: "vendor-1" }, select: { isActive: true } });
+    expect(mocks.affiliateUpdate).toHaveBeenCalledWith({ where: { id: "affiliate-1", vendorId: "vendor-1" }, data: expect.objectContaining({ isActive }) });
   });
 });
 
@@ -6122,6 +6141,7 @@ describe("refundPaymentTransactionAction", () => {
           create: mocks.courseCommissionLedgerEntryCreate,
         },
         coursePayout: {
+          groupBy: async () => [],
           findUnique: mocks.coursePayoutFindUnique,
           findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
           create: mocks.coursePayoutCreate,
@@ -6412,6 +6432,7 @@ describe("refundPaymentTransactionAction", () => {
           create: mocks.courseCommissionLedgerEntryCreate,
         },
         coursePayout: {
+          groupBy: async () => [],
           findUnique: mocks.coursePayoutFindUnique,
           findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
           create: mocks.coursePayoutCreate,
@@ -6501,6 +6522,7 @@ describe("refundPaymentTransactionAction", () => {
           create: mocks.courseCommissionLedgerEntryCreate,
         },
         coursePayout: {
+          groupBy: async () => [],
           findUnique: mocks.coursePayoutFindUnique,
           findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
           create: mocks.coursePayoutCreate,
@@ -7014,6 +7036,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,
@@ -7066,6 +7089,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,
@@ -7159,6 +7183,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         aggregate: mocks.courseCommissionLedgerEntryAggregate, findUnique: mocks.courseCommissionLedgerEntryFindUnique, create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique, findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate, updateMany: mocks.coursePayoutUpdateMany,
       },
@@ -7223,6 +7248,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,
@@ -7313,6 +7339,7 @@ describe("FIN-02 settlement mutation invariants", () => {
         create: mocks.courseCommissionLedgerEntryCreate,
       },
       coursePayout: {
+        groupBy: async () => [],
         findUnique: mocks.coursePayoutFindUnique,
         findUniqueOrThrow: mocks.coursePayoutFindUniqueOrThrow,
         create: mocks.coursePayoutCreate,

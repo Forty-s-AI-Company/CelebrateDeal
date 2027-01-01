@@ -94,6 +94,17 @@ describe("affiliate click attribution", () => {
     expect(response.headers.getSetCookie().join("\n")).toContain("celebratedeal_attribution=");
   });
 
+  it("does not give the page's sale to another promoter whose code is only in the request body (A22-04)", async () => {
+    db.affiliate.findFirst.mockResolvedValue({ id: "affiliate-other" });
+    const response = await POST(request({ referralCode: "other" }));
+
+    expect(response.status).toBe(200);
+    expect(db.affiliateClick.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ affiliateId: null, referralCode: null }) }));
+    expect(db.teamClickAttribution.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ promoterMembershipId: "member-a", source: "EXISTING_OWNER", referralCode: null }),
+    }));
+  });
+
   it("records a shared playback click with source-page lineage even without a referral code", async () => {
     const response = await POST(request({}, "https://app.example.test/api/affiliate-clicks?sourcePage=b-page"));
 

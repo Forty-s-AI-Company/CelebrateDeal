@@ -23,7 +23,7 @@ import AffiliateStatement from "./page";
 
 const row = { monthKey: "2026-10", earnedMonthKey: "2026-10", status: "pending", attributedAt: new Date("2026-10-06T00:00:00.000Z"), balanceCents: 6900 };
 const statement = {
-  affiliate: { id: "affiliate-upline", name: "合成上線", code: "TESTP1" },
+  affiliate: { id: "affiliate-upline", name: "合成上線", code: "TESTP1", isActive: true },
   balanceCents: 11970,
   requiresReconciliation: false,
   commissions: [

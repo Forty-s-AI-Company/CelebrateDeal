@@ -26,10 +26,10 @@ describe("/policies route", () => {
   });
 
   it("switches to the effective wording from the Taipei effective date onward", () => {
-    vi.useFakeTimers({ now: new Date("2026-12-23T23:59:59+08:00") });
+    vi.useFakeTimers({ now: new Date("2026-12-28T23:59:59+08:00") });
     expect(renderToStaticMarkup(<PoliciesPage />)).toContain("預定生效日為");
 
-    vi.setSystemTime(new Date("2026-12-24T00:00:00+08:00"));
+    vi.setSystemTime(new Date("2026-12-29T00:00:00+08:00"));
     const html = renderToStaticMarkup(<PoliciesPage />);
     expect(html).toContain(`本版本已於 ${policyCenterPublication.effectiveDateLabel}生效`);
     expect(html).not.toContain("預定生效日為");

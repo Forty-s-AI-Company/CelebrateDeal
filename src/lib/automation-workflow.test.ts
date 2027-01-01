@@ -43,6 +43,17 @@ function withClaimTransaction<T>(db: T): T {
 
 const dispatchAutomationEvent: typeof dispatchAutomationEventOnDb = (db, ...rest) => dispatchAutomationEventOnDb(withClaimTransaction(db), ...rest);
 
+// The legacy voucher bearer key stops at 2027-01-01 00:00 Taiwan time
+// (derived-key-purposes.ts). Tests that need it either side of that instant pin
+// Date, so they do not depend on the day they run.
+const LAST_INSTANT_OF_LEGACY_VOUCHER_KEY = new Date("2026-12-31T15:59:59.999Z");
+const LEGACY_VOUCHER_KEY_RETIRED = new Date("2026-12-31T16:00:00.000Z");
+
+function pinClock(now: Date) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(now);
+}
+
 const event = {
   vendorId: "vendor-1",
   eventId: "event-1",
@@ -66,7 +77,10 @@ describe("smart automation workflow engine", () => {
     vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://app.example.test");
     mocks.enqueueLineNotification.mockResolvedValue({ status: "queued", deliveryId: "delivery-1" });
   });
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
 
   it("validates condition/action contracts and evaluates trigger-specific thresholds", () => {
     expect(AUTOMATION_TRIGGERS).toEqual(expect.arrayContaining(["form_registered", "consultation_booked", "consultation_no_show", "form_no_show", "webinar_attended_duration_gte"]));
@@ -989,7 +1003,7 @@ describe("smart automation workflow engine", () => {
     }
   });
 
-  it("rebuilds the link of a grant issued under the legacy voucher key on retry", async () => {
+  function legacyVoucherGrantRetry() {
     const conflict = new Prisma.PrismaClientKnownRequestError("duplicate", {
       code: "P2002",
       clientVersion: Prisma.prismaVersion.client,
@@ -1019,6 +1033,12 @@ describe("smart automation workflow engine", () => {
       product: { findFirst: vi.fn().mockResolvedValue({ id: "product-1", currency: "TWD" }) },
       customerTagAssignment: {}, lineOfficialAccount: {}, lineUserIdentity: {}, lineDelivery: {},
     };
+    return { db, legacyBearer };
+  }
+
+  it("rebuilds the link of a grant issued under the legacy voucher key on retry", async () => {
+    pinClock(LAST_INSTANT_OF_LEGACY_VOUCHER_KEY);
+    const { db, legacyBearer } = legacyVoucherGrantRetry();
     mocks.enqueueLineNotification.mockResolvedValueOnce({ status: "queued" });
 
     await expect(dispatchAutomationEvent(db as never, event)).resolves.toEqual([{ ruleId: "rule-1", status: "completed" }]);
@@ -1029,7 +1049,18 @@ describe("smart automation workflow engine", () => {
     expect(db.automationVoucherGrant.create.mock.calls[0]?.[0].data.claimTokenHash).not.toBe(hashInteractionBearer(legacyBearer));
   });
 
+  it("no longer rebuilds a legacy-key grant link once the legacy voucher key is retired", async () => {
+    pinClock(LEGACY_VOUCHER_KEY_RETIRED);
+    const { db } = legacyVoucherGrantRetry();
+
+    await expect(dispatchAutomationEvent(db as never, event)).resolves.toEqual([{ ruleId: "rule-1", status: "failed" }]);
+    expect(mocks.enqueueLineNotification).not.toHaveBeenCalled();
+    expect(db.automationExecutionLog.update.mock.calls.at(-1)?.[0].data).toMatchObject({ status: "failed", errorCode: "action_failed" });
+    expect(legacyDerivedKeyUseCount("automation-voucher-bearer")).toBe(0);
+  });
+
   it("does not hand out another tenant's voucher link when the conflicting row belongs elsewhere", async () => {
+    pinClock(LAST_INSTANT_OF_LEGACY_VOUCHER_KEY);
     const conflict = new Prisma.PrismaClientKnownRequestError("duplicate", {
       code: "P2002",
       clientVersion: Prisma.prismaVersion.client,
@@ -1067,6 +1098,7 @@ describe("smart automation workflow engine", () => {
   it.each([
     ["created after the rotation", new Date("2026-10-27T00:00:00.000Z")],
   ])("fails explicitly instead of sending a broken link for a legacy-key grant %s", async (_label, createdAt) => {
+    pinClock(LAST_INSTANT_OF_LEGACY_VOUCHER_KEY);
     const conflict = new Prisma.PrismaClientKnownRequestError("duplicate", {
       code: "P2002",
       clientVersion: Prisma.prismaVersion.client,

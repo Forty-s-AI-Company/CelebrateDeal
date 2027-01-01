@@ -226,7 +226,8 @@ describe("partner-hint cookie (A21-09)", () => {
     expect(production((source) => source.includes("livePartnerHintSubmissionId") || source.includes("celebratedeal_lph_")))
       .toEqual(["lib/live-attendance-cookie.ts", "lib/live-partner-entry.ts"]);
     expect(production((source) => source.includes('@/lib/live-partner-entry"')))
-      .toEqual(["app/(viewer)/live/[slug]/page.tsx", "app/api/affiliate-clicks/route.ts", "app/api/form-submissions/route.ts", "lib/live-partner-destination.ts", "lib/live-watch-link.ts"]);
+      // A22-04: checkout reads the newer registration's entry cookie (newerRegistrationEntry), never the hint.
+      .toEqual(["app/(viewer)/live/[slug]/page.tsx", "app/api/affiliate-clicks/route.ts", "app/api/form-submissions/route.ts", "app/api/payments/checkout/route.ts", "lib/live-partner-destination.ts", "lib/live-watch-link.ts"]);
     // The form takes the room's entry only, which never reads the hint.
     expect(production((source) => source.includes("roomRegistrationCredit"))).toEqual(["app/api/form-submissions/route.ts", "lib/live-partner-entry.ts"]);
   });

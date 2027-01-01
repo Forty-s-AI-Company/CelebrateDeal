@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import type { AffiliateBankScope } from "./affiliate-bank-account";
+import { PAYABLE_AFFILIATE_WHERE } from "./affiliate-outstanding-commission";
 const Id = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/u);
 /** Bounded private read model. No bank/tax ciphertext or plaintext crosses
  * this boundary; a caller-supplied mode never grants manager permission. */
@@ -13,10 +14,10 @@ export async function getAffiliateRemunerationDashboard(db: Pick<PrismaClient, "
       const manager = await tx.vendorMember.findFirst({ where: { vendorId: scope.vendorId, userId: actor.userId, role: { in: ["owner", "admin"] }, status: "active", user: { status: "active" } }, select: { id: true } });
       if (!manager) return null;
     } else {
-      const access = await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: { isActive: true }, member: { userId: actor.userId, status: "active", user: { status: "active" } } }, select: { revision: true } });
+      const access = await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: PAYABLE_AFFILIATE_WHERE, member: { userId: actor.userId, status: "active", user: { status: "active" } } }, select: { revision: true } });
       if (!access) return null;
     }
-    const affiliate = await tx.affiliate.findFirst({ where: { vendorId: scope.vendorId, id: scope.affiliateId, isActive: true }, select: { name: true } });
+    const affiliate = await tx.affiliate.findFirst({ where: { vendorId: scope.vendorId, id: scope.affiliateId, ...PAYABLE_AFFILIATE_WHERE }, select: { name: true } });
     if (!affiliate) return null;
     if (cursor && !await tx.affiliatePayout.findFirst({ where: { ...scope, id: cursor }, select: { id: true } })) return null;
     const profile = await tx.affiliatePayeeProfile.findUnique({ where: { vendorId_affiliateId: scope }, select: { revision: true, recipientType: true, nhiTreatment: true, exemptionReference: true, invoiceReference: true, approvedRevision: true, approvedAt: true } });

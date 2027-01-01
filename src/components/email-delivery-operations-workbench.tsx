@@ -114,7 +114,7 @@ function DailyUsagePanel({ usage }: { usage: DailyUsage }) {
         </ul>
       ) : (
         <p className="mt-2 text-xs text-slate-600">
-          目前尚未設定每日上限，只統計用量，所有信都會照常寄出。用量以台灣時間每天 0 點重新計算，含已寄出與正在寄送的信。
+          目前尚未設定每日上限，只統計用量。用量以台灣時間每天 0 點重新計算，含已寄出與正在寄送的信。
         </p>
       )}
       {reached ? (

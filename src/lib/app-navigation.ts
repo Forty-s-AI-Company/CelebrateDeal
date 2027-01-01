@@ -77,7 +77,7 @@ export const settingsGroups: NavGroup[] = [
   {
     label: "帳務與方案",
     items: [
-      { href: "/billing/usage", label: "用量與扣點", icon: Activity, financeOnly: true, feature: "billing", description: "查看串流、場次與儲存用量及服務費估算。" },
+      { href: "/billing/usage", label: "用量與扣點", icon: Activity, financeOnly: true, feature: "billing", description: "查看串流、場次與儲存用量。" },
       { href: "/billing/payment-methods", label: "平台服務付款方式", icon: CreditCard, financeOnly: true, feature: "funnel_binding", description: "綁定與管理支付平台服務費的付款方式。" },
       { href: "/billing/plans", label: "方案", icon: Tags, financeOnly: true, feature: "billing", description: "比較並變更平台月費方案。" },
       { href: "/billing/invoices", label: "帳單", icon: ReceiptText, financeOnly: true, feature: "billing", description: "查看與下載平台帳單紀錄。" },

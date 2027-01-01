@@ -92,7 +92,7 @@ async function readMonthsWithoutSettlement(tx: Prisma.TransactionClient) {
     ORDER BY unsettled."vendorId", unsettled."monthKey" LIMIT ${MAX_REPORTED_MONTHS + 1}
   `;
   return rows.map((row): MonthWithoutSettlement => ({
-    ...row, grossAmountCents: Number(row.grossAmountCents), refundAmountCents: Number(row.refundAmountCents), carriedInCents: Number(row.carriedInCents),
+    ...row, grossAmountCents: Number(row.grossAmountCents), refundAmountCents: Number(row.refundAmountCents), carriedInCents: Number(row.carriedInCents), courseShareReturnedCents: Number(row.courseShareReturnedCents),
   }));
 }
 
@@ -100,7 +100,8 @@ async function readMonthsWithoutSettlement(tx: Prisma.TransactionClient) {
  * Settlements whose payments still add up to the stored gross (the others are
  * in `items` or are drafts to regenerate) but whose payout base does not match
  * the money: nothing for platform-collected payments, or other fees since the
- * lock. The base is `payoutableAmountCents` without the carry.
+ * lock. The base is `payoutableAmountCents` without the carry and before the
+ * students' course shares were taken (A22-06): the platform pays those itself.
  */
 async function readPayoutMismatches(tx: Prisma.TransactionClient) {
   return tx.$queryRaw<Array<{
@@ -117,7 +118,7 @@ async function readPayoutMismatches(tx: Prisma.TransactionClient) {
       WHERE r."status" = 'processed' AND ${SETTLED_REVENUE} GROUP BY 1, 2
     ), settled AS (
       SELECT s."vendorId", s."id" AS "settlementId", s."monthKey", s."lockedAt", ${SETTLEMENT_COLLECTION} AS "collection",
-             (s."payoutableAmountCents" - s."carriedInCents")::bigint AS "settledNetCents",
+             (s."payoutableAmountCents" - s."carriedInCents" + s."coursePromoterShareCents")::bigint AS "settledNetCents",
              (COALESCE(paid."platformNet", 0) - COALESCE(refunded."platformNet", 0))::bigint AS "platformNetCents",
              (s."grossRevenueCents" - COALESCE(paid.fees, 0) + COALESCE(refunded.fees, 0))::bigint AS "currentNetCents"
       FROM "Settlement" s

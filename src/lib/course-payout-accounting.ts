@@ -1,12 +1,11 @@
-import { Prisma } from "@prisma/client";
-import { ledgerReadBatches } from "@/lib/affiliate-commission-accounting";
-import { monthRange } from "@/lib/billing";
+import type { Prisma } from "@prisma/client";
+import type { CourseShareGroup, CourseSharePayer } from "@/lib/course-share-month";
 import { calculateNetReferenceAmountCents } from "@/lib/payment-net-reference";
 import { settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 
 export type CoursePayoutDb = Pick<
   Prisma.TransactionClient,
-  "courseCommissionAllocation" | "courseCommissionLedgerEntry" | "coursePayout"
+  "courseCommissionAllocation" | "coursePayout"
 >;
 
 export type CoursePayoutPeriod = {
@@ -86,129 +85,61 @@ export function summarizeCoursePayoutReferences(
   );
 }
 
-function payoutAmounts(amountCents: number, reference: CoursePayoutReferenceSummary) {
-  if (!Number.isSafeInteger(amountCents) || amountCents < 0) {
-    throw new CoursePayoutMutationConflict("課程 payout 淨額不可為負數或非整數。");
-  }
-  return {
-    commissionAmountCents: amountCents,
-    adjustmentAmountCents: 0,
-    finalAmountCents: amountCents,
-    grossSalesAmountCents: reference.grossSalesAmountCents,
-    netReferenceAmountCents: reference.netReferenceAmountCents,
-  };
-}
-
-/** The course shares whose payment is settled in this period, for every recipient or for one. */
-function periodAllocationWhere(period: CoursePayoutPeriod, recipientMembershipId?: string) {
-  return {
-    vendorId: period.vendorId,
-    ...(recipientMembershipId === undefined ? {} : { recipientMembershipId }),
-    // A20-11: a payment booked after its month was locked is paid out in the month that settles it.
-    paymentTransaction: settlementMonthPaymentWhere(period.monthKey, period),
-  } satisfies Prisma.CourseCommissionAllocationWhereInput;
-}
-
 /**
- * A21-11: what the period owes each recipient, read in sets instead of share
- * by share. The balance of a share is the sum of its
- * immutable ledger, as in courseCommissionLedgerBalance.
+ * A22-06: creates the month's payouts, inside the transaction that locks it.
+ * The month is locked once, so a row is created once and its amounts never
+ * change: later refunds, lost disputes and voids belong to a later month
+ * (course-commission-accounting.ts).
+ *
+ * - The teacher's row only shows what the merchant payout contains.
+ * - A student's row is paid by the platform, which withheld it from the
+ *   merchant payout, or by the merchant when it collected the month itself. It
+ *   can be negative (refunds of earlier months) and lowers the next transfer.
+ * - Money voided with this month as its return month was already taken out of
+ *   the student's balance, but its reversal is in this month's ledger; the
+ *   adjustment puts it back, so the void counts once.
  */
-async function coursePayoutBalances(db: CoursePayoutDb, period: CoursePayoutPeriod, recipientMembershipId?: string) {
-  const allocations = await db.courseCommissionAllocation.findMany({
-    where: periodAllocationWhere(period, recipientMembershipId),
-    orderBy: { id: "asc" },
-    select: { recipientMembershipId: true, ...payoutReferenceSelect },
-  });
-  const byRecipient = new Map<string, ReturnType<typeof payoutAmounts>>();
-  const balanceOf = new Map<string, number>();
-  for (const ids of ledgerReadBatches(allocations.map((allocation) => allocation.id))) {
-    const balances = await db.courseCommissionLedgerEntry.groupBy({
-      by: ["courseCommissionAllocationId"],
-      where: { vendorId: period.vendorId, courseCommissionAllocationId: { in: ids } },
-      _sum: { amountCents: true },
-    });
-    for (const row of balances) balanceOf.set(row.courseCommissionAllocationId, row._sum.amountCents ?? 0);
-  }
-  const recipients = new Map<string, typeof allocations>();
-  for (const allocation of allocations) {
-    const own = recipients.get(allocation.recipientMembershipId);
-    if (own) own.push(allocation);
-    else recipients.set(allocation.recipientMembershipId, [allocation]);
-  }
-  for (const [recipient, own] of recipients) {
-    const reference = summarizeCoursePayoutReferences(own);
-    const balanceCents = own.reduce((sum, allocation) => sum + (balanceOf.get(allocation.id) ?? 0), 0);
-    byRecipient.set(recipient, payoutAmounts(balanceCents, reference));
-  }
-  return byRecipient;
-}
-
-/** Creates or refreshes the period's pending payout of every recipient that is owed something. */
-export async function syncCoursePayoutsForSettlement(db: CoursePayoutDb, period: CoursePayoutPeriod) {
-  const { vendorId, monthKey } = period;
-  const owed = [...await coursePayoutBalances(db, period)].filter(([, amounts]) => amounts.finalAmountCents !== 0);
-  if (owed.length === 0) return;
-
-  const existingPayouts = new Map((await db.coursePayout.findMany({ where: { vendorId, monthKey } })).map((payout) => [payout.recipientMembershipId, payout]));
-  const missing: Prisma.CoursePayoutCreateManyInput[] = [];
-  for (const [recipientMembershipId, amounts] of owed) {
-    const existing = existingPayouts.get(recipientMembershipId);
-    if (!existing) {
-      missing.push({ vendorId, recipientMembershipId, monthKey, ...amounts, status: "pending" });
-      continue;
-    }
-    if (existing.status !== "pending") {
-      if (existing.finalAmountCents !== amounts.finalAmountCents
-        || (existing.grossSalesAmountCents != null && existing.grossSalesAmountCents !== amounts.grossSalesAmountCents)
-        || (existing.netReferenceAmountCents != null && existing.netReferenceAmountCents !== amounts.netReferenceAmountCents)) {
-        throw new CoursePayoutMutationConflict("已完成的課程 payout 金額不可被重算。");
-      }
-      continue;
-    }
-    // Only a payout created before the month was locked gets here, so this is not one write per share.
-    const updated = await db.coursePayout.updateMany({
-      where: { id: existing.id, vendorId, status: "pending" },
-      data: amounts,
-    });
-    if (updated.count !== 1) throw new CoursePayoutMutationConflict("課程 payout 已被其他交易變更。");
-  }
-  if (missing.length > 0) await db.coursePayout.createMany({ data: missing });
-}
-
-/** Refresh an already-created pending payout after a refund/dispute ledger write. */
-export async function reconcileCoursePayoutForAllocation(
+export async function createCoursePayoutsForLockedMonth(
   db: CoursePayoutDb,
-  input: { vendorId: string; allocationId: string; monthKey: string; start: Date; end: Date },
+  period: CoursePayoutPeriod & { shares: readonly CourseShareGroup[]; monthPayer: CourseSharePayer },
 ) {
-  const allocation = await db.courseCommissionAllocation.findUnique({
-    where: { vendorId_id: { vendorId: input.vendorId, id: input.allocationId } },
-    select: { recipientMembershipId: true, paymentTransaction: { select: { settlementMonthKey: true } } },
+  const { vendorId, monthKey, shares, monthPayer } = period;
+  const voided = await db.coursePayout.groupBy({
+    by: ["recipientMembershipId"],
+    where: { vendorId, recipientRole: "promoter", payer: "platform", status: "void", voidSettlementMonthKey: monthKey },
+    _sum: { finalAmountCents: true },
   });
-  if (!allocation) throw new CoursePayoutMutationConflict("找不到課程分潤 allocation。");
-  // A20-11: the payout that holds a late payment is the one of the month that settled it.
-  const settledMonthKey = allocation.paymentTransaction?.settlementMonthKey;
-  const period = settledMonthKey
-    ? { vendorId: input.vendorId, monthKey: settledMonthKey, ...monthRange(settledMonthKey) }
-    : { vendorId: input.vendorId, monthKey: input.monthKey, start: input.start, end: input.end };
+  const creditOf = new Map(voided.map((row) => [row.recipientMembershipId, row._sum.finalAmountCents ?? 0]));
+  const rows = shares.filter((share) => share.recipientRole === "promoter" || share.amountCents !== 0);
+  const hasPlatformRow = new Set(rows.filter((share) => share.payer === "platform").map((share) => share.recipientMembershipId));
+  if ([...creditOf.keys()].some((membershipId) => !hasPlatformRow.has(membershipId))) {
+    throw new CoursePayoutMutationConflict("作廢的學生分潤在這個月份沒有沖回紀錄。");
+  }
+  if (rows.length === 0) return;
 
-  const existing = await db.coursePayout.findUnique({
-    where: {
-      vendorId_recipientMembershipId_monthKey: {
-        vendorId: input.vendorId,
-        recipientMembershipId: allocation.recipientMembershipId,
-        monthKey: period.monthKey,
-      },
-    },
+  const sales = await db.courseCommissionAllocation.findMany({
+    where: { vendorId, paymentTransaction: settlementMonthPaymentWhere(monthKey, period) },
+    orderBy: { id: "asc" },
+    select: { recipientMembershipId: true, recipientRole: true, ...payoutReferenceSelect },
   });
-  if (!existing || existing.status !== "pending") return existing;
-
-  const owed = (await coursePayoutBalances(db, period, allocation.recipientMembershipId)).get(allocation.recipientMembershipId);
-  const amounts = owed ?? payoutAmounts(0, summarizeCoursePayoutReferences([]));
-  const updated = await db.coursePayout.updateMany({
-    where: { id: existing.id, vendorId: input.vendorId, status: "pending" },
-    data: amounts,
+  const salesOf = new Map<string, typeof sales>();
+  for (const sale of sales) {
+    const key = `${sale.recipientRole}|${sale.recipientMembershipId}`;
+    const own = salesOf.get(key);
+    if (own) own.push(sale);
+    else salesOf.set(key, [sale]);
+  }
+  await db.coursePayout.createMany({
+    data: rows.map(({ recipientMembershipId, recipientRole, payer, amountCents }) => {
+      const adjustmentAmountCents = payer === "platform" ? creditOf.get(recipientMembershipId) ?? 0 : 0;
+      // The month's own sales; a row of the other payer only holds refunds of older months.
+      const own = payer === "settlement" || payer === monthPayer ? salesOf.get(`${recipientRole}|${recipientMembershipId}`) ?? [] : [];
+      const { grossSalesAmountCents, netReferenceAmountCents } = summarizeCoursePayoutReferences(own);
+      return {
+        vendorId, recipientMembershipId, monthKey, recipientRole, payer, status: "pending",
+        commissionAmountCents: amountCents, adjustmentAmountCents, finalAmountCents: amountCents + adjustmentAmountCents,
+        grossSalesAmountCents, netReferenceAmountCents,
+      };
+    }),
   });
-  if (updated.count !== 1) throw new CoursePayoutMutationConflict("退款後課程 payout 已被其他交易變更。");
-  return db.coursePayout.findUniqueOrThrow({ where: { id: existing.id } });
 }

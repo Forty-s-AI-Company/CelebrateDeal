@@ -298,9 +298,10 @@ const STATIC_MATRIX: Array<{ feature: string; file: string; gate: RegExp; count?
   { feature: "danmaku", file: "src/app/api/live-danmaku/scripted/route.ts", gate: /featureGateResponse\(auth\.vendor, "danmaku"\)/u },
   { feature: "danmaku", file: "src/app/(app)/lives/[id]/edit/page.tsx", gate: /danmakuEnabled=\{isFeatureEnabled\(vendor, "danmaku"\)\}/u },
   // email_sequences (F-3): pages, Server Actions, and the per-vendor check of enrollment, backfill and worker
+  // (A22-02 adds the sixth: holding due sequence runs of a vendor at the monthly e-mail limit)
   ...["page.tsx", "new/page.tsx", "[id]/edit/page.tsx"].map((file) => ({ feature: "email_sequences", file: `src/app/(app)/messages/sequences/${file}`, gate: /requireFeatureOrNotFound\(vendor, "email_sequences"\)/u })),
   { feature: "email_sequences", file: "src/app/actions/email-sequence-actions.ts", gate: /requireFeature\(vendor, "email_sequences"\)/u },
-  { feature: "email_sequences", file: "src/lib/delayed-step-runs.ts", gate: /isFeatureEnabled\(vendor, EMAIL_SEQUENCES_FEATURE\)|betaFeatureGrants: \{ has: EMAIL_SEQUENCES_FEATURE \}|\$\{EMAIL_SEQUENCES_FEATURE\} = ANY\(v\."betaFeatureGrants"\)/gu, count: 5 },
+  { feature: "email_sequences", file: "src/lib/delayed-step-runs.ts", gate: /isFeatureEnabled\(vendor, EMAIL_SEQUENCES_FEATURE\)|betaFeatureGrants: \{ has: EMAIL_SEQUENCES_FEATURE \}|\$\{EMAIL_SEQUENCES_FEATURE\} = ANY\(v\."betaFeatureGrants"\)/gu, count: 6 },
   // automation_delayed_steps (F-4 PR 2): step Server Actions, the page section, run creation, the worker and the send-time check
   { feature: "automation_delayed_steps", file: "src/app/actions/automation-actions.ts", gate: /requireFeature\(vendor, AUTOMATION_DELAYED_STEPS_FEATURE\)/gu, count: 3 },
   { feature: "automation_delayed_steps", file: "src/app/(app)/settings/automations/page.tsx", gate: /isFeatureEnabled\(vendor, AUTOMATION_DELAYED_STEPS_FEATURE\)/u },

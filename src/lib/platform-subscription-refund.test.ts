@@ -5,7 +5,7 @@ const payment = { id: "synthetic-payment", vendorId: "synthetic-vendor", payment
  metadata: { billingPurpose: "platform_subscription_checkout", platformSubscriptionId: "subscription-A", billingPlanId: "plan-A" } };
 function db(otherActive = false) {
  const subscription = { id: "subscription-A", vendorId: payment.vendorId, planId: "plan-A", status: "active" };
- const mocks = { vendorSubscription: { findFirst: vi.fn().mockResolvedValueOnce(subscription).mockResolvedValueOnce(otherActive ? { id: "subscription-B" } : null), update: vi.fn().mockResolvedValue({ ...subscription, status: "payment_refunded" }) },
+ const mocks = { vendorSubscription: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValueOnce(subscription).mockResolvedValueOnce(otherActive ? { id: "subscription-B" } : null), update: vi.fn().mockResolvedValue({ ...subscription, status: "payment_refunded" }) },
  refundRecord: { aggregate: vi.fn().mockResolvedValue({ _sum: { refundAmountCents: 100 } }) }, vendorUsageLimit: { upsert: vi.fn() } };
  return { mocks, client: mocks as unknown as Prisma.TransactionClient };
 }

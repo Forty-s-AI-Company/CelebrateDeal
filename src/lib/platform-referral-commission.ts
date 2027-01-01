@@ -32,7 +32,7 @@ export type PlatformReferralCommissionDb = Pick<
 export type PlatformReferralAccrualDb = PlatformReferralCommissionDb & PlatformReferralVendorStopDb & PlatformReferralTierDb;
 
 /**
- * A refund or dispute also reads the referrer's payout of that month (see
+ * A refund or dispute also reads the referrer's payouts (see
  * readPayoutHoldingCommission), and may give the month to another plan payment
  * of the vendor (accrueRemainingPlanPayment).
  */
@@ -447,15 +447,14 @@ async function laterPaymentReferral(
   };
 }
 
-/** The commission of a plan purchase after the first one: on the whole amount paid, for the month it was paid in. */
+/** The commission of a plan purchase after the first one: on the whole amount paid, for the month it paid for. */
 async function planPurchaseCommission(
   db: PlatformReferralAccrualDb,
   referral: NonNullable<Awaited<ReturnType<typeof laterPaymentReferral>>>,
-  payment: { vendorId: string; subscriptionId: string; paymentTransactionId: string; grossAmountCents: number; currency: string; occurredAt: Date },
+  payment: { vendorId: string; subscriptionId: string; paymentTransactionId: string; grossAmountCents: number; currency: string; occurredAt: Date; serviceMonthKey: string },
 ): Promise<CommissionIdentity> {
   const { firstPayment } = referral;
   const commissionRateBpsSnapshot = await commissionRateBps(db, referral);
-  const paidMonthKey = monthKey(payment.occurredAt);
   return {
     ownerUserId: firstPayment.ownerUserId,
     vendorId: payment.vendorId,
@@ -469,8 +468,8 @@ async function planPurchaseCommission(
     paidAmountCents: payment.grossAmountCents,
     commissionAmountCents: commissionAmountCents(payment.grossAmountCents, commissionRateBpsSnapshot),
     currency: requiredText(payment.currency, "currency").toUpperCase(),
-    monthKey: paidMonthKey,
-    serviceMonthKey: paidMonthKey,
+    monthKey: monthKey(payment.occurredAt),
+    serviceMonthKey: payment.serviceMonthKey,
   };
 }
 
@@ -499,6 +498,8 @@ export async function accruePlatformReferralPlanChangeCommission(
     currency: string;
     occurredAt: Date;
     hasRefundedOrder: boolean;
+    /** The month the payment paid for: the one the plan started in. Default: the month it was paid in. */
+    serviceMonthKey?: string;
   },
 ) {
   if (input.hasRefundedOrder || input.grossAmountCents <= 0) return null;
@@ -513,10 +514,11 @@ export async function accruePlatformReferralPlanChangeCommission(
     return existing;
   }
 
-  const referral = await laterPaymentReferral(db, { ...input, serviceMonthKey: monthKey(input.occurredAt) });
+  const serviceMonthKey = input.serviceMonthKey ?? monthKey(input.occurredAt);
+  const referral = await laterPaymentReferral(db, { ...input, serviceMonthKey });
   if (!referral) return null;
 
-  const data = await planPurchaseCommission(db, referral, input);
+  const data = await planPurchaseCommission(db, referral, { ...input, serviceMonthKey });
   if (data.commissionAmountCents === 0) return null;
 
   return createCommissionWithAccrual(db, data, input);
@@ -613,9 +615,10 @@ export async function accruePlatformReferralRenewalCommission(
 }
 
 /**
- * A21-03: reads the referrer's payout that adds up this commission's month, in
- * the transaction that reverses the commission. Marking that payout paid reads
- * the same ledger and writes the same payout row, so under Serializable the
+ * A21-03: reads the referrer's payouts in the transaction that reverses the
+ * commission: the one that adds up its month, and the later ones, which may
+ * carry late commission of this month (A22-05). Marking such a payout paid
+ * reads the same ledger and writes a row read here, so under Serializable the
  * two can never both commit from the state before the other: one of them
  * aborts, and its retry sees the new ledger or the paid payout. Nothing is
  * written to the payout here; finance recalculates it
@@ -623,10 +626,10 @@ export async function accruePlatformReferralRenewalCommission(
  */
 async function readPayoutHoldingCommission(
   db: PlatformReferralReversalDb,
-  commission: { ownerUserId: string; monthKey: string },
+  commission: { ownerUserId: string },
 ) {
-  await db.platformReferralPayout.findUnique({
-    where: { ownerUserId_monthKey: { ownerUserId: commission.ownerUserId, monthKey: commission.monthKey } },
+  await db.platformReferralPayout.findMany({
+    where: { ownerUserId: commission.ownerUserId },
     select: { id: true, status: true },
   });
 }
@@ -647,6 +650,10 @@ const ACTIVATED_SUBSCRIPTION_STATUSES = ["active", "ended"];
  * level go on (planPaymentInForce, countPayingReferredVendors). With several,
  * the newest one earns: the plan the vendor has now.
  *
+ * A payment belongs to the month its plan started in: the month it pays for,
+ * which is the month it was paid in except for an older checkout of a cheaper
+ * plan that started the next month (A22-03 review M-3).
+ *
  * Called only by the event that took the commission from something to nothing,
  * in that event's own Serializable transaction. A repeated notification, the
  * start of a chargeback, or anything that arrives after finance voided the
@@ -657,14 +664,16 @@ const ACTIVATED_SUBSCRIPTION_STATUSES = ["active", "ended"];
  */
 async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, reversed: { vendorId: string; serviceMonthKey: string }) {
   const { vendorId, serviceMonthKey } = reversed;
-  const [from, until] = [new Date(`${serviceMonthKey}-01T00:00:00.000Z`), new Date(`${serviceMonthKey}-01T00:00:00.000Z`)];
+  const [paidFrom, from, until] = [0, 1, 2].map(() => new Date(`${serviceMonthKey}-01T00:00:00.000Z`)) as [Date, Date, Date];
   until.setUTCMonth(until.getUTCMonth() + 1);
+  // A plan starts at its payment, or on the first of the month after it.
+  paidFrom.setUTCMonth(paidFrom.getUTCMonth() - 1);
   const payments = await db.paymentTransaction.findMany({
     where: {
       vendorId,
       paymentMode: "platform",
       status: { in: REMAINING_PAYMENT_STATUSES },
-      occurredAt: { gte: from, lt: until },
+      occurredAt: { gte: paidFrom, lt: until },
       metadata: { path: ["billingPurpose"], equals: PLAN_CHECKOUT_BILLING_PURPOSE },
       platformReferralCommission: null,
     },
@@ -675,7 +684,7 @@ async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, revers
     const subscriptionId = (payment.metadata as { platformSubscriptionId?: unknown }).platformSubscriptionId;
     if (typeof subscriptionId !== "string" || platformPaymentWorkItemMarker(payment.metadata)) continue;
     const subscription = await db.vendorSubscription.findFirst({
-      where: { id: subscriptionId, vendorId, status: { in: ACTIVATED_SUBSCRIPTION_STATUSES } }, select: { id: true },
+      where: { id: subscriptionId, vendorId, status: { in: ACTIVATED_SUBSCRIPTION_STATUSES }, startedAt: { gte: from, lt: until } }, select: { id: true },
     });
     if (!subscription) continue;
     const referral = await laterPaymentReferral(db, {
@@ -683,7 +692,7 @@ async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, revers
     });
     if (!referral) continue;
 
-    const data = await planPurchaseCommission(db, referral, { ...payment, vendorId, subscriptionId: subscription.id, paymentTransactionId: payment.id });
+    const data = await planPurchaseCommission(db, referral, { ...payment, vendorId, subscriptionId: subscription.id, paymentTransactionId: payment.id, serviceMonthKey });
     const refundedCents = refundedShareCents(data, payment.refundedAmountCents);
     if (data.commissionAmountCents - refundedCents <= 0) continue;
     const event = { providerName: payment.providerName, eventIdentity: `remaining:${payment.id}`, occurredAt: payment.occurredAt };

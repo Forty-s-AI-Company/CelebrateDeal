@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
+import { PAYABLE_AFFILIATE_WHERE } from "@/lib/affiliate-outstanding-commission";
 import { affiliateCommissionSource } from "@/lib/affiliate-commission-source";
 import { settlementMonthKeyOf } from "@/lib/settlement-period";
 import { ACTIVE_VENDOR_WHERE } from "@/lib/vendor-suspension-state";
@@ -26,7 +27,7 @@ export async function setAffiliatePortalAccess(db: Database, manager: { vendorId
       if (revoked.count !== 1) throw new AffiliatePortalConflict("Stale access grant");
       return {revision:input.expectedRevision+1};
     }
-    const affiliate = await tx.affiliate.findFirst({where:{id:input.affiliateId,vendorId:manager.vendorId,isActive:true},select:{id:true}});
+    const affiliate = await tx.affiliate.findFirst({where:{id:input.affiliateId,vendorId:manager.vendorId,...PAYABLE_AFFILIATE_WHERE},select:{id:true}});
     const member = await tx.vendorMember.findFirst({where:{id:input.vendorMemberId,vendorId:manager.vendorId,status:"active",user:{status:"active"}},select:{id:true}});
     if (!affiliate || !member) return null;
     const existing = await tx.affiliatePortalAccess.findUnique({where:{vendorId_affiliateId:key},select:{revision:true}});
@@ -49,7 +50,7 @@ export async function getAffiliatePortalStatement(db: Database, actor: { userId:
   if (![actor.userId,vendorId,affiliateId,...(cursor?[cursor]:[])].every(value=>id.safeParse(value).success)) return null;
   return db.$transaction(async tx => {
     // F-036: partners of a suspended vendor lose the portal with the rest of the tenant.
-    const access = await tx.affiliatePortalAccess.findFirst({where:{vendorId,affiliateId,active:true,affiliate:{isActive:true},member:{status:"active",userId:actor.userId,user:{status:"active"},vendor:{is:ACTIVE_VENDOR_WHERE}}},select:{affiliate:{select:{id:true,name:true,code:true}},revision:true}});
+    const access = await tx.affiliatePortalAccess.findFirst({where:{vendorId,affiliateId,active:true,affiliate:PAYABLE_AFFILIATE_WHERE,member:{status:"active",userId:actor.userId,user:{status:"active"},vendor:{is:ACTIVE_VENDOR_WHERE}}},select:{affiliate:{select:{id:true,name:true,code:true,isActive:true}},revision:true}});
     if (!access) return null;
     const where = {vendorId,affiliateId};
     const anchor = cursor ? await tx.affiliateCommission.findFirst({where:{...where,id:cursor},select:{id:true,attributedAt:true}}) : null;
@@ -72,7 +73,7 @@ export async function listAffiliatePortalAccess(db: Database, actor: {userId:str
  const parts=cursor?.split(".");
  if(parts&&(parts.length!==2||!parts.every(part=>id.safeParse(part).success)))return null;
  return db.$transaction(async tx=>{
-  const where={active:true,affiliate:{isActive:true},member:{userId:actor.userId,status:"active",user:{status:"active"},vendor:{is:ACTIVE_VENDOR_WHERE}}};
+  const where={active:true,affiliate:PAYABLE_AFFILIATE_WHERE,member:{userId:actor.userId,status:"active",user:{status:"active"},vendor:{is:ACTIVE_VENDOR_WHERE}}};
   const anchor=parts?await tx.affiliatePortalAccess.findFirst({where:{...where,vendorId:parts[0]!,affiliateId:parts[1]!},select:{vendorId:true,affiliateId:true}}):null;
   if(parts&&!anchor)return null;
   const rows=await tx.affiliatePortalAccess.findMany({where:{...where,...(anchor?{OR:[{vendorId:{gt:anchor.vendorId}},{vendorId:anchor.vendorId,affiliateId:{gt:anchor.affiliateId}}]}:{})},orderBy:[{vendorId:"asc"},{affiliateId:"asc"}],take:21,select:{vendorId:true,affiliateId:true,affiliate:{select:{name:true}},member:{select:{vendor:{select:{slug:true,name:true}}}}}});
@@ -82,7 +83,7 @@ export async function listAffiliatePortalAccess(db: Database, actor: {userId:str
 
 /** Whether the current member of the current vendor holds at least one valid
  * portal grant: the same definition of "valid" as the portal listing above
- * (active grant, active affiliate, active member and user), additionally bound
+ * (active grant, payable affiliate, active member and user), additionally bound
  * to the session's vendor and member. Used only to show the portal link. */
 export async function hasActiveAffiliatePortalAccess(db: Pick<PrismaClient, "affiliatePortalAccess">, scope: { vendorId: string; vendorMemberId: string; userId: string }) {
   if (![scope.vendorId, scope.vendorMemberId, scope.userId].every(value => id.safeParse(value).success)) return false;
@@ -91,7 +92,7 @@ export async function hasActiveAffiliatePortalAccess(db: Pick<PrismaClient, "aff
       vendorId: scope.vendorId,
       vendorMemberId: scope.vendorMemberId,
       active: true,
-      affiliate: { isActive: true },
+      affiliate: PAYABLE_AFFILIATE_WHERE,
       member: { userId: scope.userId, status: "active", user: { status: "active" } },
     },
     select: { affiliateId: true },

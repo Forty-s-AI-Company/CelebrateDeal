@@ -345,6 +345,86 @@ describe("platform referral dashboard (PostgreSQL)", () => {
     expect(dashboard.rows.filter((row) => row.disputeOpen)).toHaveLength(1);
   });
 
+  /** A referrer with one referred vendor: commissions, payouts and what the page then shows. */
+  async function referrerWithPayouts() {
+    const referrer = await createUser("late");
+    const { code } = await getOrCreateSelfServePlatformReferralCode(db, { userId: referrer.id });
+    const vendor = await createVendor((await createUser("late-vendor-owner")).id);
+    return {
+      earn: (monthKey: string, amountCents: number, refundedCents = 0) => createCommission({
+        ownerUserId: referrer.id, code, monthKey, amountCents, vendorId: vendor.id,
+        extraEntries: refundedCents ? [{ entryType: "refund", amountCents: -refundedCents }] : [],
+      }),
+      refund: ({ commission }: { commission: { id: string } }, amountCents: number) => db.platformReferralCommissionLedgerEntry.create({
+        data: { platformReferralCommissionId: commission.id, entryType: "refund", amountCents: -amountCents, providerName: "demo", eventIdentity: "later-refund", deduplicationKey: `later-refund-${commission.id}`, occurredAt: new Date() },
+      }),
+      payout: (monthKey: string, status: string, commissionAmountCents: number, adjustmentAmountCents = 0) => {
+        const data = { status, commissionAmountCents, adjustmentAmountCents, finalAmountCents: commissionAmountCents + adjustmentAmountCents, paidAt: status === "paid" ? new Date() : null };
+        return db.platformReferralPayout.upsert({ where: { ownerUserId_monthKey: { ownerUserId: referrer.id, monthKey } }, create: { ownerUserId: referrer.id, monthKey, ...data }, update: data });
+      },
+      shown: async () => {
+        const { totals, rows } = await loadPlatformReferralDashboard(db, referrer.id);
+        return { totals, rows: rows.map((row) => [row.monthKey, row.netCents, row.status]).reverse() };
+      },
+    };
+  }
+
+  it("counts late commission of a paid month as unpaid until a later payout pays it (A22-05)", async () => {
+    const r = await referrerWithPayouts();
+    await r.earn("2026-08", 1_000);
+    await r.payout("2026-08", "paid", 1_000);
+    await r.earn("2026-08", 700);
+    const late = [["2026-08", 1_000, "paid"], ["2026-08", 700, "recorded"]];
+    expect(await r.shown()).toEqual({ totals: { recorded: 700, processing: 0, paid: 1_000, reversed: 0 }, rows: late });
+
+    // Carried by the next month: pending, batched, voided (owed again), then paid with the month after.
+    await r.earn("2026-09", 300);
+    await r.payout("2026-09", "pending", 300, 700);
+    expect((await r.shown()).totals).toEqual({ recorded: 1_000, processing: 0, paid: 1_000, reversed: 0 });
+    await r.payout("2026-09", "batched", 300, 700);
+    expect(await r.shown()).toEqual({ totals: { recorded: 0, processing: 1_000, paid: 1_000, reversed: 0 }, rows: [...late, ["2026-09", 300, "processing"]] });
+    await r.payout("2026-09", "paid", 300);
+    await r.payout("2026-10", "void", 0, 700);
+    expect((await r.shown()).totals).toEqual({ recorded: 700, processing: 0, paid: 1_300, reversed: 0 });
+    await r.payout("2026-11", "paid", 0, 700);
+    expect(await r.shown()).toEqual({
+      totals: { recorded: 0, processing: 0, paid: 2_000, reversed: 0 },
+      rows: [["2026-08", 1_000, "paid"], ["2026-08", 700, "paid"], ["2026-09", 300, "paid"]],
+    });
+  });
+
+  it("adds up several late months, of which only the older one has been paid since (A22-05)", async () => {
+    const r = await referrerWithPayouts();
+    for (const monthKey of ["2026-07", "2026-08"]) {
+      await r.earn(monthKey, 1_000);
+      await r.payout(monthKey, "paid", 1_000);
+    }
+    await r.earn("2026-07", 200);
+    await r.payout("2026-09", "paid", 0, 200);
+    await r.earn("2026-08", 500);
+    expect(await r.shown()).toEqual({
+      totals: { recorded: 500, processing: 0, paid: 2_200, reversed: 0 },
+      rows: [["2026-07", 1_000, "paid"], ["2026-08", 1_000, "paid"], ["2026-07", 200, "paid"], ["2026-08", 500, "recorded"]],
+    });
+  });
+
+  it("keeps what was really transferred as paid after a refund, without hiding another month's late commission (A22-05)", async () => {
+    const r = await referrerWithPayouts();
+    const overpaid = await r.earn("2026-07", 1_000);
+    await r.payout("2026-07", "paid", 1_000);
+    await r.earn("2026-08", 600);
+    await r.payout("2026-08", "paid", 600);
+    await r.refund(overpaid, 400);
+    await r.earn("2026-08", 500);
+    expect((await r.shown()).totals).toEqual({ recorded: 500, processing: 0, paid: 1_600, reversed: 400 });
+
+    // The late amount is carried and paid, then refunded: it left the platform all the same.
+    const carried = await r.earn("2026-08", 100);
+    await r.payout("2026-09", "paid", 0, 600);
+    await r.refund(carried, 100);
+    expect((await r.shown()).totals).toEqual({ recorded: 0, processing: 0, paid: 2_200, reversed: 500 });
+  });
+
   it("shows empty results for a user without a code", async () => {
     const user = await createUser("empty");
     await expect(loadPlatformReferralDashboard(db, user.id)).resolves.toEqual({
