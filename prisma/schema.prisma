@@ -1487,6 +1487,9 @@ model DelayedStepRun {
   cancelReason       String?
   claimedAt          DateTime?
   attemptCount       Int       @default(0)
+  /// A22-02：目前這一步第一次因每月寄信上限被延後的時間；之後再延後不覆蓋。這一步執行、被跳過或 run 換到下一步時清空。
+  /// 有值時，這一步從這個時間起算超過 7 天才跳過（沒有值時照 24 小時規則）。
+  monthlyLimitHeldAt DateTime?
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 

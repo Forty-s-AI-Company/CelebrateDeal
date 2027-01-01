@@ -591,6 +591,16 @@ describe("GET /api/jobs/email-deliveries", () => {
     expect(JSON.stringify(body)).not.toContain("private-");
   });
 
+  it("reports what the monthly limit held or ended as allowed statuses, without tenant data (A22-02)", async () => {
+    mocks.processDueEmailDeliveries.mockResolvedValue([
+      { deliveryId: "private-held", status: "deferred_monthly_limit" },
+      { deliveryId: "private-expired", status: "expired_monthly_limit" },
+    ]);
+    const body = await (await GET(request("g7-21-cron-secret", "GET"))).json();
+    expect(body.results).toEqual([{ status: "deferred_monthly_limit" }, { status: "expired_monthly_limit" }]);
+    expect(JSON.stringify(body)).not.toContain("private-");
+  });
+
   it("reports a daily-limit deferral as an allowed status, without tenant data", async () => {
     mocks.processDueEmailDeliveries.mockResolvedValue([{ deliveryId: "private-deferred", status: "deferred_daily_limit" }]);
     const response = await GET(request("g7-21-cron-secret", "GET"));

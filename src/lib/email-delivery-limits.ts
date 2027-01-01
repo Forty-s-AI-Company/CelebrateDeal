@@ -1,11 +1,13 @@
 import type { Prisma } from "@prisma/client";
 import { AUTOMATION_EMAIL_TRIGGER, DELAYED_STEP_EMAIL_TRIGGERS } from "@/lib/automation-email-trigger";
-import { EMAIL_DELIVERY_SENT_STATUSES } from "@/lib/email-delivery-status";
+import { EMAIL_DELIVERY_LEASE_MS, EMAIL_DELIVERY_SENT_STATUSES } from "@/lib/email-delivery-status";
+import { utcMonthKey } from "@/lib/settlement-month-scope";
 
 /**
  * WO-B10: e-mail throughput per job round and the per-vendor daily limit.
+ * A22-02: the per-vendor monthly limit of the vendor's plan (at the end).
  *
- * Every setting is a deployment environment variable with a platform default.
+ * Every setting of WO-B10 is a deployment environment variable with a platform default.
  * An invalid value fails preflight (`getEnvCheckReport`) and falls back to the
  * default at run time, so a typo never stops mail or silently enforces a limit.
  * Client-safe: no server imports (the delivery log component reads the codes).
@@ -142,10 +144,12 @@ export function dailyLimitReleaseTime(code: string | null | undefined, nextAttem
   return parseDailyLimitReleasedCode(code)?.releasedAt ?? null;
 }
 
-/** The plain failure code behind the daily-limit markers (for the log's reason and the retry rules). */
+/** The plain failure code behind the limit markers (for the log's reason and the retry rules). */
 export function underlyingDeliveryErrorCode(code: string | null | undefined): string | null {
   if (!code) return null;
   if (isDailyLimitDeferredCode(code)) return underlyingDeliveryErrorCode(failureBeforeDailyLimitDeferral(code));
+  const monthly = parseMonthlyLimitCode(code);
+  if (monthly) return monthly.failureCode;
   const released = parseDailyLimitReleasedCode(code);
   if (released) return released.failureCode;
   return code;
@@ -314,4 +318,265 @@ export async function loadEmailDailyUsage(
     database.emailDelivery.count({ where: dailyLimitSkippedTodayWhere(vendorId, now) }),
   ]);
   return { usedToday, limit: policy.enforced ? policy.limit : null, enforced: policy.enforced, deferred, skippedToday };
+}
+
+/**
+ * A22-02 (owner decision 2026-12-29): e-mails a vendor's plan includes each
+ * UTC month (`BillingPlan.includedEmails`, 0 = no limit), the same months as
+ * usage and settlement. Every e-mail counts; only `marketing` mail (see
+ * dailyLimitClass) is held once the month's usage reaches the limit. It is
+ * checked again every UTC day, which is also when a new month starts, and ends
+ * as `suppressed` once it has been held for more than EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS.
+ *
+ * `EmailDelivery.lastErrorCode` markers:
+ * - `monthly_limit_deferred:<held since, epoch ms>[:<failure code>]` while held;
+ * - `monthly_limit_resumed:<held since, epoch ms>[:<failure code>]` once there
+ *   is room again but the e-mail still waits its turn (review MINOR-1): no
+ *   longer held, and released when it is claimed;
+ * - `monthly_limit_released:<released, epoch ms>:<held since, epoch ms>[:<failure code>]`
+ *   from the claim after the hold until the e-mail is sent or ends, so a retry
+ *   keeps both times.
+ * A held e-mail the daily limit then defers becomes `daily_limit_deferred:<marker>`.
+ */
+export const EMAIL_MONTHLY_LIMIT_DEFERRED_CODE = "monthly_limit_deferred";
+export const EMAIL_MONTHLY_LIMIT_RESUMED_CODE = "monthly_limit_resumed";
+export const EMAIL_MONTHLY_LIMIT_RELEASED_CODE = "monthly_limit_released";
+/** Final `lastErrorCode` (status `suppressed`) of marketing mail held for too long. */
+export const EMAIL_MONTHLY_LIMIT_EXPIRED_CODE = "monthly_limit_expired";
+/** dispatchEmailDelivery results (also allowed job response statuses). */
+export const EMAIL_MONTHLY_LIMIT_DEFERRED_STATUS = "deferred_monthly_limit" as const;
+export const EMAIL_MONTHLY_LIMIT_EXPIRED_STATUS = "expired_monthly_limit" as const;
+export const EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS = 7 * DAY_MS;
+/**
+ * Due marketing rows of one vendor held (or ended) together. Larger than the
+ * daily limit's batch: a hold can last for days, and every day the whole
+ * backlog comes due once and must leave the round's queue at once.
+ */
+export const EMAIL_MONTHLY_LIMIT_BACKLOG_BATCH = 5_000;
+
+const MONTHLY_PATTERN = /^monthly_limit_(?:(deferred)|(resumed)|released:(\d{1,15})):(\d{1,15})(?::(.+))?$/u;
+
+/** A monthly marker (not one behind a daily deferral); `releasedAt` is set only once the e-mail was claimed after the hold. */
+function parseMonthlyLimitCode(code: string | null | undefined) {
+  const match = MONTHLY_PATTERN.exec(code ?? "");
+  if (!match) return null;
+  return {
+    state: match[1] ? "held" as const : match[2] ? "resumed" as const : "released" as const,
+    releasedAt: match[3] === undefined ? null : new Date(Number(match[3])),
+    heldSince: new Date(Number(match[4])),
+    failureCode: match[5] ?? null,
+  };
+}
+
+/** When the monthly limit first held this delivery; null for one it never held. */
+export function monthlyLimitHeldSince(code: string | null | undefined) {
+  return parseMonthlyLimitCode(failureBeforeDailyLimitDeferral(code) ?? code)?.heldSince ?? null;
+}
+
+/** Held by the monthly limit and not released since (also behind a later daily deferral). */
+export function isMonthlyLimitHeldCode(code: string | null | undefined) {
+  return parseMonthlyLimitCode(failureBeforeDailyLimitDeferral(code) ?? code)?.state === "held";
+}
+
+/** Let go by the monthly limit but not claimed yet: it waits its turn and goes out by itself. */
+export function isMonthlyLimitResumedCode(code: string | null | undefined) {
+  return parseMonthlyLimitCode(code)?.state === "resumed";
+}
+
+/** The marker of held mail the limit lets go before it is claimed, keeping its first hold and last failure. */
+export function monthlyLimitResumedCode(previous: string | null | undefined, heldSince: Date) {
+  const failureCode = underlyingDeliveryErrorCode(previous);
+  return `${EMAIL_MONTHLY_LIMIT_RESUMED_CODE}:${heldSince.getTime()}${failureCode ? `:${failureCode}` : ""}`;
+}
+
+/** Waiting for either limit right now. */
+export function isLimitDeferredCode(code: string | null | undefined) {
+  return isDailyLimitDeferredCode(code) || parseMonthlyLimitCode(code)?.state === "held";
+}
+
+/** `lastErrorCode` filter of the rows waiting for either limit. */
+export const LIMIT_DEFERRED_CODE_WHERE = {
+  OR: [
+    { lastErrorCode: { startsWith: EMAIL_DAILY_LIMIT_DEFERRED_CODE } },
+    { lastErrorCode: { startsWith: EMAIL_MONTHLY_LIMIT_DEFERRED_CODE } },
+  ],
+} satisfies Prisma.EmailDeliveryWhereInput;
+
+/**
+ * Mail a limit held back, also once the monthly limit let it go and it waits
+ * its turn (review MINOR-1): it is sent after fresh mail (dueDeliveryPage), so
+ * a released backlog never queues ahead of new reminders and confirmations.
+ */
+export const LIMIT_BACKLOG_CODE_WHERE = {
+  OR: [...LIMIT_DEFERRED_CODE_WHERE.OR, { lastErrorCode: { startsWith: EMAIL_MONTHLY_LIMIT_RESUMED_CODE } }],
+} satisfies Prisma.EmailDeliveryWhereInput;
+
+/** The marker for a delivery the monthly limit holds: the first hold time and the last failure stay, other markers go. */
+export function monthlyLimitDeferredCode(previous: string | null | undefined, now: Date) {
+  const heldSince = monthlyLimitHeldSince(previous) ?? now;
+  const failureCode = underlyingDeliveryErrorCode(previous);
+  return `${EMAIL_MONTHLY_LIMIT_DEFERRED_CODE}:${heldSince.getTime()}${failureCode ? `:${failureCode}` : ""}`;
+}
+
+/** What a delivery one of the limits held carries from its release on. */
+export type LimitRelease = { releasedAt: Date; heldSince: Date | null };
+
+export function limitReleasedCode(release: LimitRelease, failureCode?: string | null) {
+  if (!release.heldSince) return dailyLimitReleasedCode(release.releasedAt, failureCode);
+  return `${EMAIL_MONTHLY_LIMIT_RELEASED_CODE}:${release.releasedAt.getTime()}:${release.heldSince.getTime()}${failureCode ? `:${failureCode}` : ""}`;
+}
+
+/** The release a delivery already claimed once after a hold carries, if any. */
+export function parseLimitReleasedCode(code: string | null | undefined): LimitRelease | null {
+  const monthly = parseMonthlyLimitCode(code);
+  if (monthly) return monthly.releasedAt ? { releasedAt: monthly.releasedAt, heldSince: monthly.heldSince } : null;
+  const daily = parseDailyLimitReleasedCode(code);
+  return daily ? { releasedAt: daily.releasedAt, heldSince: null } : null;
+}
+
+/**
+ * The release of a delivery about to be claimed at `now`. A backlog the
+ * monthly limit held can take longer than 6 hours to send after it is let go,
+ * so such an e-mail is released when it is claimed, not when it came due; the
+ * 7 days since `heldSince` still bound how long it waits.
+ */
+export function limitReleaseAtClaim(code: string | null | undefined, nextAttemptAt: Date | null | undefined, now: Date): LimitRelease | null {
+  const released = parseLimitReleasedCode(code);
+  if (released) return released;
+  const heldSince = monthlyLimitHeldSince(code);
+  if (heldSince) return { releasedAt: now, heldSince };
+  const releasedAt = dailyLimitReleaseTime(code, nextAttemptAt);
+  return releasedAt ? { releasedAt, heldSince: null } : null;
+}
+
+/** The UTC month containing `now`: [start, end). */
+export function utcMonthWindow(now: Date) {
+  const start = new Date(`${utcMonthKey(now)}-01T00:00:00.000Z`);
+  return { start, end: new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1)) };
+}
+
+/** When mail the monthly limit holds is looked at again: the next UTC day, so never later than the start of a new month. */
+export function nextMonthlyLimitCheck(now: Date) {
+  return new Date((Math.floor(now.getTime() / DAY_MS) + 1) * DAY_MS);
+}
+
+type MonthlyLimitDatabase = {
+  emailDelivery: Pick<Prisma.TransactionClient["emailDelivery"], "count">;
+  vendorSubscription: Pick<Prisma.TransactionClient["vendorSubscription"], "findFirst">;
+};
+
+/**
+ * Review MINOR-3: a plan that once ran and stopped (ended, refunded in full,
+ * or not renewed) keeps limiting the vendor; only a vendor that never had a
+ * plan is not limited. Plans that never started (pending_payment,
+ * payment_failed, payment_superseded) do not count.
+ */
+const LAPSED_PLAN_STATUSES = ["ended", "payment_refunded"];
+/** The same order as the plan page and the usage page. */
+export const CURRENT_PLAN_ORDER = [{ startedAt: "desc" }, { createdAt: "desc" }] satisfies Prisma.VendorSubscriptionOrderByWithRelationInput[];
+
+/**
+ * The vendor's monthly limit: its newest active plan's, as the plan page
+ * shows; without one, the newest plan that ran. 0 = no limit, also for a
+ * vendor that never had a plan.
+ */
+export async function vendorMonthlyEmailLimit(database: Pick<MonthlyLimitDatabase, "vendorSubscription">, vendorId: string) {
+  const select = { plan: { select: { includedEmails: true } } } as const;
+  const subscription = await database.vendorSubscription.findFirst({ where: { vendorId, status: "active" }, orderBy: CURRENT_PLAN_ORDER, select })
+    ?? await database.vendorSubscription.findFirst({ where: { vendorId, status: { in: LAPSED_PLAN_STATUSES } }, orderBy: CURRENT_PLAN_ORDER, select });
+  return Math.max(0, subscription?.plan.includedEmails ?? 0);
+}
+
+/**
+ * Review MAJOR-1: which of these vendors have used their whole month, read
+ * together once per delayed-step round (vendorMonthlyEmailLimit and
+ * MonthlyEmailUsageRound for many vendors at once).
+ */
+export async function vendorsAtMonthlyEmailLimit(
+  database: {
+    emailDelivery: Pick<Prisma.TransactionClient["emailDelivery"], "groupBy">;
+    vendorSubscription: Pick<Prisma.TransactionClient["vendorSubscription"], "findMany">;
+  },
+  vendorIds: readonly string[],
+  now: Date,
+) {
+  const full = new Set<string>();
+  if (vendorIds.length === 0) return full;
+  const subscriptions = await database.vendorSubscription.findMany({
+    where: { vendorId: { in: [...vendorIds] }, status: { in: ["active", ...LAPSED_PLAN_STATUSES] } },
+    orderBy: CURRENT_PLAN_ORDER,
+    select: { vendorId: true, status: true, plan: { select: { includedEmails: true } } },
+  });
+  const limits = new Map<string, number>();
+  for (const active of [true, false]) {
+    for (const row of subscriptions) {
+      if ((row.status === "active") === active && !limits.has(row.vendorId)) limits.set(row.vendorId, Math.max(0, row.plan.includedEmails));
+    }
+  }
+  const limited = [...limits].filter(([, limit]) => limit > 0).map(([vendorId]) => vendorId);
+  if (limited.length === 0) return full;
+  const month = utcMonthWindow(now);
+  const usage = await database.emailDelivery.groupBy({
+    by: ["vendorId"],
+    where: {
+      vendorId: { in: limited },
+      OR: [{ status: { in: [...EMAIL_DELIVERY_SENT_STATUSES] }, sentAt: { gte: month.start, lt: month.end } }, { status: "sending" }],
+    },
+    _count: { _all: true },
+  });
+  for (const row of usage) if (row._count._all >= limits.get(row.vendorId)!) full.add(row.vendorId);
+  return full;
+}
+
+/**
+ * One job round's memory. Each vendor's limit is read once, and the part of
+ * the month that can no longer change (`sentAt` older than a send's lease) is
+ * counted once; every check then only counts the last minutes and the mail
+ * being sent now, so a round never adds up the month for each e-mail.
+ */
+export class MonthlyEmailUsageRound {
+  private readonly limits = new Map<string, number>();
+  private readonly settled = new Map<string, { monthStart: number; until: Date; sent: number }>();
+
+  async limit(database: Pick<MonthlyLimitDatabase, "vendorSubscription">, vendorId: string) {
+    const known = this.limits.get(vendorId);
+    if (known !== undefined) return known;
+    const limit = await vendorMonthlyEmailLimit(database, vendorId);
+    this.limits.set(vendorId, limit);
+    return limit;
+  }
+
+  /** Sent this UTC month plus being sent right now. */
+  async used(database: Pick<MonthlyLimitDatabase, "emailDelivery">, vendorId: string, now: Date) {
+    const month = utcMonthWindow(now);
+    let settled = this.settled.get(vendorId);
+    if (settled?.monthStart !== month.start.getTime()) {
+      const until = new Date(Math.max(month.start.getTime(), now.getTime() - EMAIL_DELIVERY_LEASE_MS));
+      const sent = await database.emailDelivery.count({
+        where: { vendorId, status: { in: [...EMAIL_DELIVERY_SENT_STATUSES] }, sentAt: { gte: month.start, lt: until } },
+      });
+      settled = { monthStart: month.start.getTime(), until, sent };
+      this.settled.set(vendorId, settled);
+    }
+    // One statement: an e-mail another round finishes meanwhile is counted either way.
+    const recent = await database.emailDelivery.count({
+      where: {
+        vendorId,
+        OR: [
+          { status: { in: [...EMAIL_DELIVERY_SENT_STATUSES] }, sentAt: { gte: settled.until, lt: month.end } },
+          { status: "sending" },
+        ],
+      },
+    });
+    return settled.sent + recent;
+  }
+}
+
+export type EmailMonthlyUsage = { used: number; limit: number };
+
+/** The merchant's own month for the usage page; `limit` 0 = no limit. */
+export async function loadEmailMonthlyUsage(database: MonthlyLimitDatabase, vendorId: string, now = new Date()): Promise<EmailMonthlyUsage> {
+  const round = new MonthlyEmailUsageRound();
+  const [used, limit] = await Promise.all([round.used(database, vendorId, now), round.limit(database, vendorId)]);
+  return { used, limit };
 }

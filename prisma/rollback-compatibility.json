@@ -173,6 +173,10 @@
     "20261229110100_course_promoter_settlement_validate": {
       "verdict": "compatible",
       "reason": "Only VALIDATE CONSTRAINT for the six CHECKs of 20261229110000; no schema meaning or data changes."
+    },
+    "20261229140000_delayed_step_run_monthly_limit_held_at": {
+      "verdict": "compatible",
+      "reason": "Adds nullable DelayedStepRun.monthlyLimitHeldAt without a default; older code never reads or writes it. Rollback side effect: older code ignores the column, so a step the monthly e-mail limit held more than 24 hours ago is skipped by the 24-hour rule; the value left behind is cleared when newer code moves the run on."
     }
   }
 }

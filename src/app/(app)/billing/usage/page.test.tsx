@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   transactionFindMany: vi.fn(),
   streamUsageReconciliationFindFirst: vi.fn(),
   streamOperationsAlertFindMany: vi.fn(),
+  emailDeliveryCount: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
@@ -29,6 +30,7 @@ vi.mock("@/lib/db", () => ({
     paymentTransaction: { findMany: mocks.transactionFindMany },
     streamUsageReconciliation: { findFirst: mocks.streamUsageReconciliationFindFirst },
     streamOperationsAlert: { findMany: mocks.streamOperationsAlertFindMany },
+    emailDelivery: { count: mocks.emailDeliveryCount },
   }),
 }));
 
@@ -97,6 +99,7 @@ beforeEach(() => {
   );
   mocks.streamUsageReconciliationFindFirst.mockResolvedValue(null);
   mocks.streamOperationsAlertFindMany.mockResolvedValue([]);
+  mocks.emailDeliveryCount.mockResolvedValue(0);
 });
 
 afterEach(() => {
@@ -180,6 +183,32 @@ describe("/billing/usage route", () => {
     expect(html).toContain('href="/billing/invoices"');
     expect(html).toContain('href="/billing/plans"');
     expect(html).not.toContain("剩餘 -50 分鐘");
+  });
+
+  it.each([
+    { used: 8_120, included: 10_000, shown: "8,120 / 10,000 封", note: "剩餘 1,880 封", paused: false },
+    { used: 10_000, included: 10_000, shown: "10,000 / 10,000 封", note: "行銷信已暫停，下個月恢復", paused: true },
+    // Transactional mail goes on over the limit; it costs nothing extra, so no overage is shown.
+    { used: 10_050, included: 10_000, shown: "10,050 / 10,000 封", note: "行銷信已暫停，下個月恢復", paused: true },
+    // Review NIT-3: no limit is not a limit of 0.
+    { used: 8_120, included: 0, shown: "8,120 封（不限）", note: "8,120 封（不限）", paused: false },
+  ])("shows this vendor's e-mails of the month next to the other quotas: $used of $included (A22-02)", async ({ used, included, shown, note, paused }) => {
+    mocks.findUnique.mockResolvedValueOnce({
+      streamMinutesUsed: 1, streamMinutesLimit: 100, storageMinutesUsed: 0, storageMinutesLimit: 100, creditsUsed: 0, creditsLimit: 100, billingPlan: null,
+    });
+    mocks.subscriptionFindFirst.mockResolvedValue({ paymentMode: "platform", plan: { name: "Starter", includedEmails: included } });
+    // The settled part of the month and the last minutes.
+    mocks.emailDeliveryCount.mockResolvedValueOnce(used - 20).mockResolvedValueOnce(20);
+
+    const html = renderToStaticMarkup(await BillingUsagePage());
+
+    const card = html.slice(html.indexOf("本月寄信"), html.indexOf("影片服務對帳"));
+    expect(card).toContain(shown);
+    expect(card).toContain(note);
+    expect(card).not.toContain("已超額");
+    expect(card).not.toContain("/ 0 封");
+    expect(html.includes("行銷信已暫停")).toBe(paused);
+    for (const [args] of mocks.emailDeliveryCount.mock.calls) expect(args.where.vendorId).toBe(currentVendor.id);
   });
 
   it("shows the deterministic 80 percent Stream quota notification", async () => {
