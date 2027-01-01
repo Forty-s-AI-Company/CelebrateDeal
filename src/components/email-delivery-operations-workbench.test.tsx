@@ -223,7 +223,9 @@ describe("EmailDeliveryOperationsWorkbench", () => {
     expect(html).toContain("今日已寄 <strong class=\"text-2xl font-bold text-slate-950\">12</strong> 封");
     expect(html).not.toContain("上限 <strong");
     expect(html).not.toContain("1000");
-    expect(html).toContain("目前尚未設定每日上限，只統計用量，所有信都會照常寄出。");
+    expect(html).toContain("目前尚未設定每日上限，只統計用量。");
+    // A22-02: not every e-mail goes out, the plan has a monthly limit.
+    expect(html).not.toContain("所有信都會照常寄出");
     expect(html).not.toContain("因每日上限延後");
     expect(html).not.toContain("今天的寄信量已達上限");
   });

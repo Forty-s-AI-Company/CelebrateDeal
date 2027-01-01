@@ -49,6 +49,7 @@ test("active member is denied billing plans before finance queries or MFA", asyn
       includedCredits: 9_877,
       includedEvents: 7_643,
       includedAffiliates: 6_532,
+      includedEmails: 54_321,
       overageCreditCostCents: 4_321,
       overflowWatchHourPriceCents: 3_210,
       overflowEventUnitPriceCents: 2_109,
@@ -267,6 +268,7 @@ test("active member is denied billing plans before finance queries or MFA", asyn
       `${plan.includedEvents.toLocaleString()} 場 / 月`,
       `${plan.includedAffiliates.toLocaleString()} 人`,
       `${plan.includedStorageMinutes.toLocaleString()} 分鐘`,
+      `${plan.includedEmails.toLocaleString()} 封 / 月`,
       formatCurrency(plan.paymentServiceFeeCents),
       `${plan.transactionFeeRateBps / 100}%`,
       `播放每 100 小時 ${formatCurrency(plan.overflowWatchHourPriceCents)}`,
@@ -320,7 +322,8 @@ test("active member is denied billing plans before finance queries or MFA", asyn
       forbiddenPayload: [
         ".invalid",
         'title="方案"',
-        "混合式計費：平台月費",
+        "平台只收月費與超量費",
+        "由統一金流收取",
         "僅限商店擁有者異動",
         "變更方案",
         "選擇方案",
@@ -367,7 +370,8 @@ test("active member is denied billing plans before finance queries or MFA", asyn
       page.getByRole("heading", { name: "方案", exact: true }),
     ).toHaveCount(0);
     for (const deniedText of [
-      "混合式計費：平台月費、超額用量、金流服務費、交易服務費與聯盟結算管理費分開計算。",
+      "平台只收月費與超量費；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。",
+      "由統一金流收取",
       "方案採月底月結後付，不會在此頁直接發動 PayUni 或建立商品交易。",
       "僅限商店擁有者異動",
       "變更方案",

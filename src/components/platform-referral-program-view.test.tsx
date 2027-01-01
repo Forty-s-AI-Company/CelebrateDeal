@@ -119,7 +119,7 @@ describe("PlatformReferralProgramView", () => {
     expect(html).toContain("第一次付款");
     expect(html).toContain("換方案付款");
     expect(html).toContain("朋友實際付的金額 × 當月佣金比例（這個月是 20%）");
-    expect(html).toContain("超量使用費、服務費與稅金不計入");
+    expect(html).toContain("超量使用費與稅金不計入");
     expect(html).toContain("在同一個瀏覽器註冊或登入");
     expect(html).not.toContain("取得我的推薦連結");
     expect(html).not.toContain("其他幣別");

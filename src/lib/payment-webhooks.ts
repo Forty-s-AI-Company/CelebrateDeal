@@ -27,7 +27,8 @@ import {
   appendCourseDisputeLedgerEntry,
 } from "@/lib/course-commission-accounting";
 import { calculateCourseAllocationPlan } from "@/lib/course-commission";
-import { affiliateCommissionSnapshotFromMetadata, hasUnreadableAffiliateCommissionSnapshot, type AffiliateCommissionSnapshot } from "@/lib/affiliate-commission-snapshot";
+import { excludeAffiliateCommission, isPromoterTheBuyer } from "@/lib/affiliate-commission-eligibility";
+import { ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE } from "@/lib/course-active-promoter";
 import { coursePolicySnapshotFromMetadata } from "@/lib/course-policy-snapshot";
 import {
   applyPaymentRefundAccounting,
@@ -75,6 +76,8 @@ import {
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
+import { alertDuePlanResult, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
+import { utcMonthKey } from "@/lib/settlement-month-scope";
 import { refundSettlementMonthKey, settlementMonthOfBookedPayment } from "@/lib/settlement-period";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
 import { PaymentProviderNotAllowedError, paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
@@ -118,6 +121,12 @@ function affiliateClickIdFromMetadata(metadata: unknown) {
   return typeof affiliateClickId === "string" && affiliateClickId.length > 0 ? affiliateClickId : null;
 }
 
+/** A22-04: frozen by the checkout when a registration newer than the verified one brought the buyer in. */
+function teamConversionClickIdFromMetadata(metadata: unknown) {
+  const clickId = metadataObject(metadata).teamConversionClickId;
+  return typeof clickId === "string" && clickId.length > 0 ? clickId : null;
+}
+
 type TeamConversionAttributionDb = Pick<
   Prisma.TransactionClient,
   "teamLeadAttribution" | "teamClickAttribution" | "teamConversionAttribution" | "teamMembership" | "courseCommissionAllocation"
@@ -125,16 +134,17 @@ type TeamConversionAttributionDb = Pick<
 
 /**
  * The promoter G a course allocation may pay: still an ACTIVE member of the
- * attribution's team in the same vendor. Shared by the attribution choice and
- * the allocation guard so both read the same rule in one transaction.
+ * attribution's team in the same vendor, whose promoter account, when one is
+ * bound, is not switched off (A22-04). Shared by the attribution choice and
+ * the allocation guard so both read the same rule in one transaction; the
+ * course earnings card reads the same rule too (ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE).
  */
 function activeCoursePromoterWhere(input: { vendorId: string; teamId: string; promoterMembershipId: string }) {
   return {
     vendorId: input.vendorId,
     id: input.promoterMembershipId,
     teamId: input.teamId,
-    status: "ACTIVE",
-    leftAt: null,
+    ...ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE,
   } satisfies Prisma.TeamMembershipWhereInput;
 }
 
@@ -183,6 +193,8 @@ export async function reconcileTeamConversionAttribution(
     paymentTransactionId: string;
     formSubmissionId: string | null;
     affiliateClickId: string | null;
+    /** A22-04: the click of a newer registration, frozen at checkout. It takes the place of the lead. */
+    registrationClickId?: string | null;
     /**
      * Instructor F from the trusted checkout's course policy snapshot (never
      * the product's current settings). Null or absent whenever the transaction
@@ -191,6 +203,8 @@ export async function reconcileTeamConversionAttribution(
      * behaviour applies and no course allocation is created either.
      */
     courseContentOwnerMembershipId?: string | null;
+    /** A22-04: whether this member is the buyer; asked for a course payment only. */
+    isBuyer?: (membershipId: string) => Promise<boolean>;
   },
 ) {
   const select = {
@@ -205,7 +219,9 @@ export async function reconcileTeamConversionAttribution(
     referralCode: true,
   } as const;
   const courseContentOwnerMembershipId = input.courseContentOwnerMembershipId ?? null;
-  const leadAttribution = input.formSubmissionId
+  const readClick = (affiliateClickId: string) => db.teamClickAttribution.findFirst({ where: { vendorId: input.vendorId, affiliateClickId }, select });
+  const registrationAttribution = input.registrationClickId ? await readClick(input.registrationClickId) : null;
+  const leadAttribution = input.formSubmissionId && !registrationAttribution
     ? await db.teamLeadAttribution.findFirst({
         where: { vendorId: input.vendorId, formSubmissionId: input.formSubmissionId },
         select,
@@ -214,13 +230,11 @@ export async function reconcileTeamConversionAttribution(
   // Without a valid course policy snapshot the click is read only when no
   // lead exists (unchanged). With one it is also read behind a lead, as the
   // lead may fail the course rule and the click is the next candidate.
-  const clickAttribution = input.affiliateClickId && (!leadAttribution || courseContentOwnerMembershipId !== null)
-    ? await db.teamClickAttribution.findFirst({
-        where: { vendorId: input.vendorId, affiliateClickId: input.affiliateClickId },
-        select,
-      })
+  const clickAttribution = input.affiliateClickId && ((!leadAttribution && !registrationAttribution) || courseContentOwnerMembershipId !== null)
+    ? await readClick(input.affiliateClickId)
     : null;
   const sources = [
+    ...(registrationAttribution ? [{ kind: "registration", attribution: registrationAttribution, leadAttributionId: null }] : []),
     ...(leadAttribution ? [{ kind: "lead", attribution: leadAttribution, leadAttributionId: leadAttribution.id }] : []),
     ...(clickAttribution ? [{ kind: "click", attribution: clickAttribution, leadAttributionId: null }] : []),
   ];
@@ -279,6 +293,9 @@ export async function reconcileTeamConversionAttribution(
     // No eligible candidate: no team conversion; the instructor keeps the
     // whole course revenue and the payment completes normally.
     if (!selected) return null;
+    // A22-04: the same for a promoter who buys the course. The sale is not
+    // passed on to an older candidate either.
+    if (selected.promoterMembershipId !== courseContentOwnerMembershipId && await input.isBuyer?.(selected.promoterMembershipId)) return null;
   }
 
   return db.teamConversionAttribution.create({
@@ -390,6 +407,10 @@ async function resolveWebhookScope(payload: PaymentWebhookPayloadInput) {
   return { vendor, existingTransaction };
 }
 
+/**
+ * Orders without a frozen merchant plan: the rate at payment time. Course
+ * orders never reach this (excludeAffiliateCommission).
+ */
 async function upsertAffiliateCommission(
   db: Pick<Prisma.TransactionClient, "affiliate" | "affiliateCommission" | "affiliateCommissionLedgerEntry" | "settlement">,
   payload: PaymentWebhookPayloadInput,
@@ -400,8 +421,6 @@ async function upsertAffiliateCommission(
   occurredAt: Date,
   hasRefundedOrder: boolean,
   referralCode: string | null | undefined,
-  /** PAY-10: promoter and rate frozen at checkout; null on older checkouts, which keep the rate at payment time. */
-  checkoutSnapshot: AffiliateCommissionSnapshot | null,
 ) {
   if (payload.eventType !== "paid") return null;
   const prior = await db.affiliateCommission.findFirst({ where: { vendorId, sourceType: "webhook", sourceId: transactionId } });
@@ -415,14 +434,14 @@ async function upsertAffiliateCommission(
   const affiliate = await db.affiliate.findFirst({
     where: {
       vendorId,
-      ...(checkoutSnapshot ? { id: checkoutSnapshot.affiliateId } : { code: normalizedReferralCode }),
+      code: normalizedReferralCode,
       isActive: true,
     },
   });
 
   if (!affiliate) return null;
 
-  const commissionRateBps = AffiliateCommissionRateBps.parse(checkoutSnapshot?.commissionRateBps ?? affiliate.commissionRateBps);
+  const commissionRateBps = AffiliateCommissionRateBps.parse(affiliate.commissionRateBps);
   const calculatedCommissionCents = commissionAmountCents(grossAmountCents, commissionRateBps);
   // C4-1: a 0% (track-only) promoter, or a rate that rounds to 0 on a small
   // order, earns nothing. Like the merchant affiliate plan, no commission row
@@ -505,7 +524,7 @@ async function upsertAffiliateCommission(
   return saved;
 }
 
-type CourseCommissionDb = Pick<Prisma.TransactionClient, "courseCommissionAllocation" | "courseCommissionLedgerEntry" | "product" | "teamMembership" | "teamConversionAttribution">;
+type CourseCommissionDb = Pick<Prisma.TransactionClient, "courseCommissionAllocation" | "courseCommissionLedgerEntry" | "product" | "settlement" | "teamMembership" | "teamConversionAttribution">;
 
 async function upsertCourseCommissionAllocations(
   db: CourseCommissionDb,
@@ -564,8 +583,9 @@ async function upsertCourseCommissionAllocations(
     },
   });
   // reconcileTeamConversionAttribution only creates a conversion for a course
-  // payment when both checks below hold (owner rule 2026-12-19), so reaching
-  // either throw means inconsistent stored data, not a buyer's journey.
+  // payment when both checks below hold (owner rule 2026-12-19). Another F is
+  // inconsistent stored data; a G who has left meanwhile is paid nothing and
+  // never fails the payment (A22-04).
   if (attribution && attribution.contentOwnerMembershipId !== contentOwner.id) {
     throw new Error("課程付款的 F 歸因與商品 policy 不一致，拒絕建立分潤 snapshot。 ");
   }
@@ -576,8 +596,7 @@ async function upsertCourseCommissionAllocations(
       where: activeCoursePromoterWhere({ vendorId, teamId: attribution.teamId, promoterMembershipId: attribution.promoterMembershipId }),
       select: { id: true },
     });
-    if (!promoter) throw new Error("課程付款的實際 G 不在同一商家／團隊或已停用。 ");
-    promoterMembershipId = promoter.id;
+    promoterMembershipId = promoter?.id ?? null;
   }
 
   const plan = calculateCourseAllocationPlan({
@@ -761,7 +780,9 @@ async function accruePlatformReferralRenewalFromTrustedTransaction(
 /**
  * A21-10: commission for a referred vendor's later plan purchase. Only a
  * server-created plan checkout whose subscription this payment has just
- * activated for this vendor qualifies.
+ * activated for this vendor qualifies; the plan's start is the month that was
+ * paid for. A payment that only scheduled its plan for next month earns when
+ * the plan starts (A22-03, scheduled-plan-change.ts).
  */
 async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   db: Parameters<typeof accruePlatformReferralPlanChangeCommission>[0],
@@ -769,7 +790,7 @@ async function accruePlatformReferralPlanChangeFromTrustedTransaction(
     vendorId: string;
     transaction: PaymentTransaction;
     trustedMetadata: unknown;
-    activatedSubscription: { id: string; vendorId: string; status: string } | null;
+    activatedSubscription: { id: string; vendorId: string; status: string; startedAt: Date } | null;
     providerName: string;
     eventIdentity: string;
     occurredAt: Date;
@@ -782,6 +803,7 @@ async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   if (billingPurposeFromMetadata(input.trustedMetadata) !== "platform_subscription_checkout") return null;
   if (!subscription || subscription.vendorId !== input.vendorId || subscription.status !== "active") return null;
   return accruePlatformReferralPlanChangeCommission(db, {
+    serviceMonthKey: utcMonthKey(subscription.startedAt),
     vendorId: input.vendorId,
     subscriptionId: subscription.id,
     paymentTransactionId: transaction.id,
@@ -1242,24 +1264,35 @@ function alertOversoldPayment(provider: string, recording: OversoldRecording) {
   }
 }
 
+/** A chargeback notice of an order with no commission or course split to correct; finance checks it with the provider. */
+const BOOKED_PAYMENT_STATUSES = new Set(["paid", "partially_refunded", "refunded"]);
+
 /**
- * PAY-10: a course checkout's stored promoter snapshot could not be read, so
- * its commission used the rate at payment time. Called after the commit.
- * Finance opens the event for the rest: no metadata, promoter or buyer value
- * is sent.
+ * A chargeback notice that finds no commission or course split. A paid order
+ * may have paid nobody (no promoter, 0 commission, A22-04), and a dispute never
+ * changes the payment, so the notice is closed and finance is alerted. Before
+ * the payment was booked its commission may still come: the notice fails as
+ * before and is retried onto it.
  */
-function alertUnreadableCommissionSnapshot(payload: PaymentWebhookPayloadInput, transaction: PaymentTransaction, webhookEventId: string | undefined) {
-  if (payload.eventType !== "paid" || transaction.status !== "paid" || !hasUnreadableAffiliateCommissionSnapshot(transaction.metadata)) return;
+function closesDisputeWithoutCommission(transaction: Pick<PaymentTransaction, "status"> | null) {
+  if (!transaction || !BOOKED_PAYMENT_STATUSES.has(transaction.status)) {
+    throw new Error("dispute webhook 找不到對應的佣金或課程分潤 snapshot。");
+  }
+  return true;
+}
+
+function alertDisputeWithoutCommission(payload: PaymentWebhookPayloadInput, paymentTransactionId: string, webhookEventId: string | undefined) {
   try {
-    captureOperationalError(new Error("Checkout commission snapshot is unreadable"), {
+    captureOperationalError(new Error("Dispute notice has no commission or course split"), {
       source: "payment_webhook",
-      operation: "affiliate_commission_snapshot_unreadable",
+      operation: "dispute_without_commission",
       provider: payload.provider,
-      status: "payment_time_rate_used",
+      status: payload.eventType,
       webhookEventId,
-    }, { level: "error", fingerprint: ["payment-affiliate-commission-snapshot-unreadable"] });
+      paymentTransactionId,
+    }, { level: "error", fingerprint: ["payment-dispute-without-commission", payload.provider] });
   } catch {
-    // The alert never changes the committed payment or the response.
+    // The alert never changes the recorded event or the response.
   }
 }
 
@@ -1321,8 +1354,12 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   let oversoldNewlyRecorded: OversoldRecording | null = null;
   // A21-02: the platform finance work items this attempt recorded for the first time.
   let workItems: (PlatformPaymentWorkItemRecording | null)[] = [];
+  // A22-03: a cheaper plan this event started, cancelled or found off sale.
+  let planSchedule: PlanScheduleAlert | null = null;
   // F-4: this event belongs to a second trade, so nothing about the payment changed.
   let secondTrade = false;
+  // Set inside the transaction and read only after it committed, like the values above.
+  let disputeWithoutCommission = false;
   const {
     transaction,
     commission,
@@ -1507,7 +1544,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     };
     // A21-02: a collection that its plan or invoice cannot use becomes a
     // platform finance work item instead of rolling the payment back.
-    const { subscription: platformSubscription, workItem: planWorkItem } = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, platformPaymentEvent));
+    const { subscription: platformSubscription, workItem: planWorkItem, planSchedule: planScheduleOutcome } = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, platformPaymentEvent));
+    planSchedule = planScheduleOutcome ?? null;
     const { invoice: invoicePayment, workItem: invoiceWorkItem } = await withPaymentWebhookStage("INVOICE", () => reconcileInvoicePayment(tx, platformPaymentEvent));
     workItems = [planWorkItem, invoiceWorkItem];
 
@@ -1521,9 +1559,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       disputeCaseId: payload.disputeCaseId,
       occurredAt,
     }));
-    if (isDisputeEvent(payload.eventType) && !disputeEntry && courseDisputeEntries.length === 0 && !platformReferralDispute) {
-      throw new Error("dispute webhook 找不到對應的佣金或課程分潤 snapshot。");
-    }
+    disputeWithoutCommission = isDisputeEvent(payload.eventType) && !disputeEntry && courseDisputeEntries.length === 0 && !platformReferralDispute
+      && closesDisputeWithoutCommission(currentTransaction);
 
     if (fulfilsPaidOrder) {
 
@@ -1532,10 +1569,12 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
         paymentTransactionId: savedTransaction.id,
         formSubmissionId,
         affiliateClickId: checkoutAffiliateClickId,
+        registrationClickId: teamConversionClickIdFromMetadata(existingMetadata),
         // Same trusted source and gate as the course allocation below.
         courseContentOwnerMembershipId: currentTransaction
           ? coursePolicySnapshotFromMetadata(existingMetadata)?.contentOwnerMembershipId ?? null
           : null,
+        isBuyer: (membershipId) => isPromoterTheBuyer(tx, { vendorId: vendor.id, transactionId: savedTransaction.id, membershipIds: [membershipId] }),
       }));
     }
 
@@ -1556,11 +1595,17 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     // Keep commission creation in the same serializable transaction as the
     // logical payment row so concurrent callbacks cannot both commit it.
 
-    const merchantPlan = fulfilsPaidOrder
+    // A22-04: a course order, a promoter switched off before this payment, or a
+    // promoter who is the buyer earns no commission, on either path below.
+    const earnsCommission = fulfilsPaidOrder && await withPaymentWebhookStage("MERCHANT_AFFILIATE", () => excludeAffiliateCommission(tx, {
+      vendorId: vendor.id, transactionId: savedTransaction.id, referralCode: checkoutReferralCode, metadata: savedTransaction.metadata,
+    })) === null;
+
+    const merchantPlan = earnsCommission
       ? await withPaymentWebhookStage("MERCHANT_AFFILIATE", () => accrueMerchantAffiliatePlan(tx, { vendorId: vendor.id, transactionId: savedTransaction.id, providerName: payload.provider, occurredAt }))
       : null;
 
-    const commission = merchantPlan ? (merchantPlan.commissions[0] ?? null) : !fulfilsPaidOrder ? null : await withPaymentWebhookStage("LEGACY_COMMISSION", () => upsertAffiliateCommission(
+    const commission = merchantPlan ? (merchantPlan.commissions[0] ?? null) : !earnsCommission ? null : await withPaymentWebhookStage("LEGACY_COMMISSION", () => upsertAffiliateCommission(
       tx,
       payload,
       vendor.id,
@@ -1570,7 +1615,6 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
       occurredAt,
       hasRefundedOrder,
       checkoutReferralCode, // trusted only from the server-created checkout (F-048)
-      affiliateCommissionSnapshotFromMetadata(existingMetadata),
     ));
 
     // First plan checkout → first-payment commission; paid monthly invoice → renewal; later plan checkout → plan change (A21-10).
@@ -1647,7 +1691,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   // Step T: one alert per payment, only for the attempt that first recorded it.
   if (oversoldNewlyRecorded) alertOversoldPayment(payload.provider, oversoldNewlyRecorded);
   alertPlatformPaymentWorkItems(workItems);
-  if (!oversoldPayment && !secondTrade) alertUnreadableCommissionSnapshot(payload, transaction, event?.id);
+  if (disputeWithoutCommission) alertDisputeWithoutCommission(payload, transaction.id, event?.id);
+  if (planSchedule) alertDuePlanResult(planSchedule);
 
   try {
     // Fiscal issuance is deliberately outside the payment transaction. An

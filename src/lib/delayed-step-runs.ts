@@ -15,7 +15,14 @@ import { createLiveViewerUrl } from "@/lib/live-public-url";
 import { isFixedSessionLive } from "@/lib/live-fixed-sessions";
 import { hasOnlySupportedMessageTemplateVariables, renderMessageTemplate } from "@/lib/message-template";
 import { isTransactionalEmailConfigured } from "@/lib/email";
-import { EMAIL_DAILY_LIMIT_DEFERRED_CODE } from "@/lib/email-delivery-limits";
+import {
+  EMAIL_DAILY_LIMIT_DEFERRED_CODE,
+  EMAIL_MONTHLY_LIMIT_DEFERRED_CODE,
+  EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS,
+  isLimitDeferredCode,
+  nextMonthlyLimitCheck,
+  vendorsAtMonthlyEmailLimit,
+} from "@/lib/email-delivery-limits";
 import { captureOperationalError } from "@/lib/monitoring";
 import { PAYMENT_PAID_RUN_ORDER_SELECT, paymentPaidRunOrderCounts } from "@/lib/payment-paid-run-order";
 import { isFeatureEnabled } from "@/lib/vendor-feature-toggles";
@@ -230,6 +237,26 @@ function purchaseSubjectKey(run: { vendorId: string; subjectKeyHash: string | nu
 }
 
 export const utcTimestamp = (value: Date) => Prisma.sql`(${value.toISOString()}::timestamptz AT TIME ZONE 'UTC')`;
+
+/**
+ * A22-02 recheck MINOR-1: a step the monthly e-mail limit holds waits, not
+ * created, until the limit's next check; `DelayedStepRun.monthlyLimitHeldAt`
+ * records when it was first held (holdEmailOnlyStepsAtMonthlyLimit). Such a
+ * step is skipped only EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS (7 days) after that
+ * time, so the 24 hours (DELAYED_STEP_STALE_AFTER_MS) never run while it is
+ * held. The column is cleared whenever the run leaves the step.
+ */
+export function isDelayedStepStale(dueAt: Date, monthlyLimitHeldAt: Date | null | undefined, now: Date) {
+  if (monthlyLimitHeldAt) return now.getTime() - monthlyLimitHeldAt.getTime() > EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS;
+  return now.getTime() - dueAt.getTime() > DELAYED_STEP_STALE_AFTER_MS;
+}
+
+/** isDelayedStepStale in SQL for run `r` and its step due at `dueAt`. */
+export function staleDelayedStepSql(dueAt: Prisma.Sql, now: Date) {
+  const staleBefore = utcTimestamp(new Date(now.getTime() - DELAYED_STEP_STALE_AFTER_MS));
+  const heldBefore = utcTimestamp(new Date(now.getTime() - EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS));
+  return Prisma.sql`(CASE WHEN r."monthlyLimitHeldAt" IS NOT NULL THEN r."monthlyLimitHeldAt" < ${heldBefore} ELSE ${dueAt} < ${staleBefore} END)`;
+}
 
 /**
  * A deployment problem (public URL, signing or encryption key) met while
@@ -722,6 +749,7 @@ async function processClaimedRun(db: Database, lease: Lease, now: Date): Promise
       formSubmissionId: true,
       subjectKeyHash: true,
       anchorAt: true,
+      monthlyLimitHeldAt: true,
       emailSequence: {
         select: {
           id: true,
@@ -806,7 +834,7 @@ async function processClaimedRun(db: Database, lease: Lease, now: Date): Promise
     return outcomeOf(lease, await commitWithDefinition(db, lease, sequence, async (tx) => {
       const completed = await tx.delayedStepRun.updateMany({
         where: leaseWhere(lease),
-        data: { status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0 },
+        data: { status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0, monthlyLimitHeldAt: null },
       });
       if (completed.count !== 1) throw new LeaseLostError();
     }), "completed");
@@ -824,7 +852,7 @@ async function processClaimedRun(db: Database, lease: Lease, now: Date): Promise
     }), "rescheduled");
   }
 
-  const stale = now.getTime() - dueAt.getTime() > DELAYED_STEP_STALE_AFTER_MS;
+  const stale = isDelayedStepStale(dueAt, run.monthlyLimitHeldAt, now);
   const template = step.messageTemplate;
   if (!stale && !isSequenceTemplateAvailable(template, lease.vendorId)) {
     // The template was switched off or re-purposed (the template editor
@@ -851,27 +879,29 @@ async function processClaimedRun(db: Database, lease: Lease, now: Date): Promise
         idempotencyKey: { startsWith: `sequence-email/${run.id}/` },
         status: { in: ["queued", "failed", "sending"] },
       },
-      select: { id: true },
+      select: { id: true, nextAttemptAt: true, lastErrorCode: true },
     });
     if (previousPending) {
       return outcomeOf(lease, await commitWithDefinition(db, lease, sequence, async (tx) => {
         const waiting = await tx.delayedStepRun.updateMany({
           where: leaseWhere(lease),
-          data: { nextRunAt: new Date(now.getTime() + DELAYED_STEP_TEMPLATE_RETRY_MS), claimedAt: null, attemptCount: 0 },
+          data: { nextRunAt: previousStepWaitUntil(previousPending, now), claimedAt: null, attemptCount: 0 },
         });
         if (waiting.count !== 1) throw new LeaseLostError();
       }), "waiting_previous");
     }
   }
 
+  // The step runs or is skipped: the next one starts without a hold (A22-02).
   const advance: Prisma.DelayedStepRunUpdateManyMutationInput = following
     ? {
         cursorDelayMinutes: step.delayMinutes,
         nextRunAt: new Date(run.anchorAt.getTime() + following.delayMinutes * 60_000),
         claimedAt: null,
         attemptCount: 0,
+        monthlyLimitHeldAt: null,
       }
-    : { cursorDelayMinutes: step.delayMinutes, status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0 };
+    : { cursorDelayMinutes: step.delayMinutes, status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0, monthlyLimitHeldAt: null };
 
   let delivery: Prisma.EmailDeliveryCreateManyInput | null = null;
   let outcome: DelayedStepResult["status"] = "queued";
@@ -962,6 +992,82 @@ async function processClaimedRun(db: Database, lease: Lease, now: Date): Promise
   return outcomeOf(lease, committed, outcome);
 }
 
+/**
+ * When a step waiting for the run's earlier unsent e-mail is looked at again:
+ * roughly the next round, or, while a limit holds that e-mail, when the limit
+ * looks at it again (A22-02 review MAJOR-1), so the run is not claimed every
+ * round for nothing.
+ */
+export function previousStepWaitUntil(previous: { nextAttemptAt: Date | null; lastErrorCode: string | null }, now: Date) {
+  const retry = new Date(now.getTime() + DELAYED_STEP_TEMPLATE_RETRY_MS);
+  return isLimitDeferredCode(previous.lastErrorCode) && previous.nextAttemptAt && previous.nextAttemptAt > retry ? previous.nextAttemptAt : retry;
+}
+
+/**
+ * A22-02 recheck MAJOR-1 and MINOR-1: due runs of vendors that used their
+ * whole monthly e-mail limit whose next step only sends e-mail (every
+ * sequence step; an automation step whose actions are all e-mails) wait for
+ * the limit's next check, without being claimed or using an attempt: their
+ * e-mails would only be held. Mixed automation steps (LINE, tags, vouchers
+ * with an e-mail) still run; the dispatch holds their e-mail. A run with no
+ * step left is not held, so it is completed as usual. Same vendor and grant
+ * conditions as the worker. The first hold of a step records its time
+ * (`monthlyLimitHeldAt`); later ones keep it. Returns the runs held.
+ */
+async function holdEmailOnlyStepsAtMonthlyLimit(db: Database, now: Date, vendorId: string | undefined, withAutomation: boolean) {
+  const due = await db.delayedStepRun.groupBy({
+    by: ["vendorId"],
+    where: dueRunWhere(now, vendorId, withAutomation),
+    orderBy: { vendorId: "asc" },
+    take: DELAYED_STEP_VENDORS_PER_ROUND,
+  });
+  const atLimit = [...await vendorsAtMonthlyEmailLimit(db, due.map((row) => row.vendorId), now)];
+  if (atLimit.length === 0) return 0;
+  const leaseCutoff = new Date(now.getTime() - DELAYED_STEP_LEASE_MS);
+  return db.$executeRaw`
+    UPDATE "DelayedStepRun" AS r
+    SET "nextRunAt" = ${utcTimestamp(nextMonthlyLimitCheck(now))},
+        "monthlyLimitHeldAt" = COALESCE(r."monthlyLimitHeldAt", ${utcTimestamp(now)}),
+        "updatedAt" = ${utcTimestamp(now)}
+    FROM "Vendor" v
+    WHERE v."id" = r."vendorId"
+      AND r."vendorId" = ANY(${atLimit}::text[])
+      AND r."status" = 'active'
+      AND r."nextRunAt" <= ${utcTimestamp(now)}
+      AND (r."claimedAt" IS NULL OR r."claimedAt" <= ${utcTimestamp(leaseCutoff)})
+      AND v."suspendedAt" IS NULL
+      AND (
+        (
+          r."emailSequenceId" IS NOT NULL
+          AND ${EMAIL_SEQUENCES_FEATURE} = ANY(v."betaFeatureGrants")
+          AND EXISTS (
+            SELECT 1 FROM "EmailSequenceStep" s
+            WHERE s."vendorId" = r."vendorId" AND s."emailSequenceId" = r."emailSequenceId"
+              AND s."isActive" AND s."delayMinutes" > r."cursorDelayMinutes"
+          )
+        )
+        ${withAutomation ? Prisma.sql`OR (
+          r."automationRuleId" IS NOT NULL
+          AND ${AUTOMATION_DELAYED_STEPS_GRANT} = ANY(v."betaFeatureGrants")
+          AND EXISTS (
+            SELECT 1 FROM (
+              SELECT s."actions" FROM "AutomationRuleStep" s
+              WHERE s."vendorId" = r."vendorId" AND s."ruleId" = r."automationRuleId"
+                AND s."isActive" AND s."delayMinutes" > r."cursorDelayMinutes"
+              ORDER BY s."delayMinutes" ASC
+              LIMIT 1
+            ) n
+            WHERE jsonb_typeof(n."actions") = 'array'
+              AND jsonb_array_length(n."actions") > 0
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(n."actions") a
+                WHERE a->>'type' IS DISTINCT FROM 'send_email_notification'
+              )
+          )
+        )` : Prisma.empty}
+      )`;
+}
+
 export type DelayedStepBudget = {
   /** Runs claimed per round, all vendors together. */
   runs: number;
@@ -987,11 +1093,19 @@ export async function countPendingSequenceEmails(db: Pick<Database, "emailDelive
       // A suspended vendor's queue is not dispatched and must not block others.
       vendor: { is: { suspendedAt: null } },
       // WO-B10: neither is one vendor's mail the daily limit moved to a later day.
+      // A22-02: nor what the monthly limit holds, also once it is due again. It
+      // is sent after fresh mail (dueDeliveryPage), and days of it must not
+      // stop every other vendor's steps until it is gone.
       OR: [
         { lastErrorCode: null },
-        { nextAttemptAt: null },
-        { nextAttemptAt: { lte: now } },
-        { NOT: { lastErrorCode: { startsWith: EMAIL_DAILY_LIMIT_DEFERRED_CODE } } },
+        {
+          NOT: { lastErrorCode: { startsWith: EMAIL_MONTHLY_LIMIT_DEFERRED_CODE } },
+          OR: [
+            { nextAttemptAt: null },
+            { nextAttemptAt: { lte: now } },
+            { NOT: { lastErrorCode: { startsWith: EMAIL_DAILY_LIMIT_DEFERRED_CODE } } },
+          ],
+        },
       ],
     },
   });
@@ -1042,7 +1156,6 @@ export function onceConfigurationReporter(): ConfigurationReporter {
  * alone, like in the worker.
  */
 async function skipStaleSteps(db: Database, now: Date, vendorId: string | undefined, pastDeadline: () => boolean) {
-  const staleBefore = new Date(now.getTime() - DELAYED_STEP_STALE_AFTER_MS);
   const leaseCutoff = new Date(now.getTime() - DELAYED_STEP_LEASE_MS);
   let skipped = 0;
   for (let pass = 0; pass < MAX_STALE_SKIP_PASSES; pass += 1) {
@@ -1089,6 +1202,7 @@ async function skipStaleSteps(db: Database, now: Date, vendorId: string | undefi
       )
       UPDATE "DelayedStepRun" AS r
       SET "cursorDelayMinutes" = due."nextDelay",
+          "monthlyLimitHeldAt" = NULL,
           "nextRunAt" = COALESCE(
             r."anchorAt" + make_interval(mins => (
               SELECT MIN(s."delayMinutes") FROM "EmailSequenceStep" s
@@ -1103,7 +1217,7 @@ async function skipStaleSteps(db: Database, now: Date, vendorId: string | undefi
       WHERE r."id" = due."id"
         AND r."status" = 'active'
         AND due."nextDelay" IS NOT NULL
-        AND r."anchorAt" + make_interval(mins => due."nextDelay") < ${utcTimestamp(staleBefore)}
+        AND ${staleDelayedStepSql(Prisma.sql`(r."anchorAt" + make_interval(mins => due."nextDelay"))`, now)}
     `;
     });
     skipped += updated;
@@ -1198,6 +1312,11 @@ export async function processDueDelayedStepRuns(
     await options.automation.skipStale(db, now, options.vendorId, pastDeadline, MAX_STALE_SKIP_PASSES);
     if (pastDeadline()) return [];
   }
+  // A22-02 recheck MAJOR-1 / MINOR-1: steps that would only queue held e-mail wait for the limit.
+  if (!providerProblem) {
+    await holdEmailOnlyStepsAtMonthlyLimit(db, now, options.vendorId, Boolean(options.automation));
+    if (pastDeadline()) return [];
+  }
   const pending = providerProblem ? 0 : await countPendingSequenceEmails(db, options.vendorId);
   const emailCapacity = providerProblem ? 0 : Math.max(0, budget.emails - pending);
   const dueWhere = dueRunWhere(now, options.vendorId, Boolean(options.automation));
@@ -1255,6 +1374,9 @@ async function runFairPasses(round: WorkerRound, dueWhere: Prisma.DelayedStepRun
     orderBy: { vendorId: "asc" },
     take: DELAYED_STEP_VENDORS_PER_ROUND,
   });
+  // A22-02: a vendor at its monthly e-mail limit is only here with mixed
+  // automation steps left (holdEmailOnlyStepsAtMonthlyLimit held the rest), so
+  // the round's e-mail capacity goes to the other vendors.
   let vendors = rotate(vendorRows.map((row) => row.vendorId), now, random);
   let emails = 0;
   for (let pass = 0; pass < DELAYED_STEP_VENDOR_PASSES && vendors.length > 0; pass += 1) {

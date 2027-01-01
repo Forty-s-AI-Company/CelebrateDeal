@@ -111,11 +111,25 @@ describe("platform referral payout page source attribution", () => {
     expect(html).toContain("-NT$20");
     expect(html).toContain("系統不會自動追回");
     expect(html).toContain("已作廢，之後又有新佣金");
+    expect(html).not.toContain("差額會併入下一個還沒進批次的月份");
     expect(html.match(/>重算這筆<\/button>/gu)).toHaveLength(1);
     expect(html.match(/name="id" value="ref-batched"/gu)).toHaveLength(1);
     // The changed batched payout can be neither paid nor voided before it is recalculated.
     expect(html).not.toContain("記錄已付款");
     expect(html).toContain("請先在上方清單重算這筆");
+  });
+
+  it("shows what a payout includes for earlier months, and that a paid month's late commission goes to a later one (A22-05)", async () => {
+    mocks.payoutFindMany.mockResolvedValue([payout("ref-carry", "batched", { adjustmentAmountCents: 500, finalAmountCents: 3500 }), payout("ref-paid", "paid")]);
+    mocks.listDifferences.mockResolvedValue([{
+      payoutId: "ref-paid", status: "paid", ownerUserId: owner.id, ownerName: owner.name, ownerEmail: owner.email, monthKey: "2026-07",
+      payoutBatchId: null, payoutAmountCents: 3000, ledgerAmountCents: 3700, differenceCents: 700,
+    }]);
+
+    const html = renderToStaticMarkup(await AdminPlatformReferralPayoutsPage({ searchParams: Promise.resolve({}) }));
+
+    expect(html.match(/含補前期差額 NT\$5(?!\d)/gu)).toHaveLength(1);
+    expect(html).toContain("已出款，之後又有新佣金。差額會併入下一個還沒進批次的月份。");
   });
 
   it("explains each payout refusal and confirms a recalculation at the top (A21-03)", async () => {

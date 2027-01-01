@@ -178,12 +178,12 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
 
     const plan = await db.billingPlan.findUniqueOrThrow({ where: { code: BETA_PLAN_CODE } });
     expect(plan).toMatchObject(BETA_PLAN);
-    expect(plan).toMatchObject({ isActive: false, monthlyPriceCents: 0, includedStreamMinutes: 90_000, includedStorageMinutes: 3_000, includedCredits: 20_000, includedEvents: 80, includedAffiliates: 30 });
+    expect(plan).toMatchObject({ isActive: false, monthlyPriceCents: 0, includedStreamMinutes: 60_000, includedStorageMinutes: 3_000, includedCredits: 20_000, includedEvents: 80, includedAffiliates: 30 });
     const [subscription, ...more] = await subscriptions(vendor.id);
     expect(more).toEqual([]);
     expect(subscription).toMatchObject({ planId: plan.id, status: "active", paymentMode: "platform", billingCycleDay: 5, startedAt: now, endedAt: null });
     expect(await usageLimit(vendor.id)).toMatchObject({
-      billingPlanId: plan.id, entitlementStatus: "active", streamMinutesLimit: 90_000, storageMinutesLimit: 3_000, creditsLimit: 20_000,
+      billingPlanId: plan.id, entitlementStatus: "active", streamMinutesLimit: 60_000, storageMinutesLimit: 3_000, creditsLimit: 20_000,
       streamMinutesUsed: 0, resetAt: new Date("2027-01-01T00:00:00.000Z"),
     });
     const [audit, ...moreAudits] = await audits(vendor.id);
@@ -192,7 +192,7 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
       actorId: actor.actorUserId, actorLabel: "platform_admin", action: "apply_beta_plan", targetType: "VendorSubscription", targetId: subscription!.id,
       ipAddress: actor.ipAddress, userAgent: actor.userAgent,
       before: { subscription: null, usageLimit: null },
-      after: { plan: { code: BETA_PLAN_CODE }, usageLimit: { streamMinutesLimit: 90_000 } },
+      after: { plan: { code: BETA_PLAN_CODE }, usageLimit: { streamMinutesLimit: 60_000 } },
     });
 
     expect(await subscriptions(other.id)).toEqual([]);
@@ -245,10 +245,10 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
   });
 
   it("uses an existing plan row as it is, and refuses one that charges, is on sale or has no limit", async () => {
-    const row = await db.billingPlan.create({ data: { ...BETA_PLAN, name: "封測方案（調整過）", includedStreamMinutes: 60_000 } });
+    const row = await db.billingPlan.create({ data: { ...BETA_PLAN, name: "封測方案（調整過）", includedStreamMinutes: 70_000 } });
     const vendor = await createVendor();
     await expect(applyBetaPlan(db, { vendorId: vendor.id, ...actor })).resolves.toMatchObject({ status: "applied" });
-    expect(await usageLimit(vendor.id)).toMatchObject({ streamMinutesLimit: 60_000 });
+    expect(await usageLimit(vendor.id)).toMatchObject({ streamMinutesLimit: 70_000 });
     expect(await db.billingPlan.findUniqueOrThrow({ where: { id: row.id } })).toEqual(row);
 
     const refused = await createVendor("refused");
@@ -290,7 +290,7 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
 
     await expect(applyBetaPlan(db, { vendorId: vendor.id, ...actor })).resolves.toMatchObject({ status: "applied" });
 
-    expect(await usageLimit(vendor.id)).toMatchObject({ entitlementStatus: "active", streamMinutesLimit: 90_000 });
+    expect(await usageLimit(vendor.id)).toMatchObject({ entitlementStatus: "active", streamMinutesLimit: 60_000 });
     expect((await subscriptions(vendor.id)).map((row) => [row.plan.code, row.status])).toEqual([[plan.code, "payment_refunded"], [BETA_PLAN_CODE, "active"]]);
     await expect(admit()).resolves.toMatchObject({ sessionId: expect.any(String) });
   });
@@ -359,31 +359,31 @@ describe("applying the closed-beta plan (PostgreSQL, O-22)", () => {
 });
 
 describe("the beta plan's minutes are enforced (PostgreSQL)", () => {
-  it("stops admission and heartbeats at 90,000 minutes only while the plan is applied", async () => {
+  it("stops admission and heartbeats at 60,000 minutes only while the plan is applied", async () => {
     const vendor = await createVendor();
     const live = await playingLive(vendor.id);
     const admit = () => admitLiveViewer(db, { vendorId: vendor.id, liveId: live.id });
     const watch = () => recordStreamUsageLedgerEntry({ vendorId: vendor.id, liveId: live.id, eventId: randomUUID(), watchSeconds: 30 });
-    await setMonthlyUsage(vendor.id, 90_000 * 60);
+    await setMonthlyUsage(vendor.id, 60_000 * 60);
 
     // Without a plan nothing stops it: the gap this work order closes.
     await expect(admit()).resolves.toMatchObject({ sessionId: expect.any(String) });
     await expect(watch()).resolves.toMatchObject({ duplicate: false });
-    expect((await loadVendorPlanOverviews(db, [vendor.id])).get(vendor.id)).toEqual({ plan: null, revoked: false, streamMinutesLimit: null, streamMinutesUsed: 90_001 });
+    expect((await loadVendorPlanOverviews(db, [vendor.id])).get(vendor.id)).toEqual({ plan: null, revoked: false, streamMinutesLimit: null, streamMinutesUsed: 60_001 });
 
     await applyBetaPlan(db, { vendorId: vendor.id, ...actor });
     // Applying did not reset the month's usage.
     expect((await loadVendorPlanOverviews(db, [vendor.id])).get(vendor.id)).toEqual({
-      plan: { name: BETA_PLAN.name, code: BETA_PLAN_CODE }, revoked: false, streamMinutesLimit: 90_000, streamMinutesUsed: 90_001,
+      plan: { name: BETA_PLAN.name, code: BETA_PLAN_CODE }, revoked: false, streamMinutesLimit: 60_000, streamMinutesUsed: 60_001,
     });
     await expect(admit()).rejects.toBeInstanceOf(StreamQuotaExceededError);
     await expect(watch()).rejects.toBeInstanceOf(StreamQuotaExceededError);
 
-    await setMonthlyUsage(vendor.id, 90_000 * 60 - 60);
+    await setMonthlyUsage(vendor.id, 60_000 * 60 - 60);
     await expect(admit()).resolves.toMatchObject({ sessionId: expect.any(String) });
     await expect(watch()).resolves.toMatchObject({ duplicate: false });
 
-    await setMonthlyUsage(vendor.id, 90_000 * 60);
+    await setMonthlyUsage(vendor.id, 60_000 * 60);
     await expect(admit()).rejects.toBeInstanceOf(StreamQuotaExceededError);
     await endBetaPlan(db, { vendorId: vendor.id, reason: "合成：封測結束", ...actor });
     await expect(admit()).resolves.toMatchObject({ sessionId: expect.any(String) });

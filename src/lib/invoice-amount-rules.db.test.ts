@@ -26,7 +26,7 @@ vi.mock("@/lib/auth", async (importOriginal) => ({
 import { generateSettlementAction, lockSettlementAction, updateSettlementAdjustmentAction } from "@/app/actions";
 import { payInvoiceAction } from "@/app/actions/invoice-actions";
 import { updateVendorBetaFeatureGrantsAction } from "@/app/actions/vendor-beta-feature-actions";
-import { BETA_PLAN, BETA_PLAN_CODE } from "@/lib/beta-plan";
+import { BETA_PLAN, BETA_PLAN_CODE, GROWTH_PLAN_QUOTA } from "@/lib/beta-plan";
 import { invoiceNumber } from "@/lib/billing";
 import { generateSettlementForVendor, settlementInvoiceBasis, settlementLockBillingError } from "@/lib/billing-cycle";
 import { runBillingCycleJob } from "@/lib/billing-cycle-job";
@@ -204,6 +204,32 @@ describe("M-1: the month whose plan was paid at checkout has no monthly fee", { 
     await runJob(t, "2026-09-05T01:00:00.000Z");
     await expect(invoice(t, AUGUST)).resolves.toMatchObject({ monthlyFeeCents: NEW_FEE, totalCents: NEW_FEE });
     await expect(readPrepaidPlanMonths(db, t.id)).resolves.toEqual([{ vendorId: t.id, subscriptionId: subscription.id, monthKey: JULY }]);
+  });
+
+  it("bills a sold plan's next month as the monthly fee and overage, and no other platform fee (A22-01)", async () => {
+    const t = await tenant("growth");
+    // Growth as the seed sells it.
+    const { subscription } = await planCheckout(t, 798_000);
+    await db.billingPlan.update({ where: { id: subscription.planId }, data: {
+      ...GROWTH_PLAN_QUOTA, overflowWatchHourPriceCents: 40_000, overflowEventUnitPriceCents: 40_000, overflowAffiliateUnitPriceCents: 30_000, overflowStorageMinutePriceCents: 150,
+    } });
+    await db.vendorSubscription.update({ where: { id: subscription.id }, data: { status: "active", startedAt: new Date("2026-06-20T00:00:00.000Z") } });
+    // 10,000 minutes (167 hours) over 1,000 hours, and 15 events over 80.
+    await db.usageRecord.create({ data: {
+      vendorId: t.id, monthKey: JULY, recordType: "stream_minutes", quantity: 70_000, unit: "minute", totalWatchMinutes: 70_000, totalEvents: 95, totalAffiliates: 30, totalStorageMinutes: 3_000,
+    } });
+    const order = await pending(t, 500_000, "buyer_order");
+    await notify(t, order, { eventType: "paid", grossAmountCents: 500_000, occurredAt: "2026-07-15T00:00:00.000Z", gatewayFeeCents: 15_000 });
+
+    await runJob(t, "2026-08-06T00:00:00.000Z");
+    const overflowFeeCents = 2 * 40_000 + 2 * 40_000;
+    await expect(invoice(t, JULY)).resolves.toMatchObject({
+      monthlyFeeCents: 798_000, overflowFeeCents, paymentServiceFeeCents: 0, transactionServiceFeeCents: 0, affiliateManagementFeeCents: 0,
+      subtotalCents: 798_000 + overflowFeeCents, totalCents: 798_000 + overflowFeeCents, status: "issued",
+    });
+    await expect(settlement(t, JULY)).resolves.toMatchObject({
+      paymentServiceFeeCents: BigInt(0), transactionServiceFeeCents: BigInt(0), affiliateManagementFeeCents: BigInt(0), finalPayoutAmountCents: BigInt(485_000),
+    });
   });
 
   it("charges the old plan's month, then nothing for the month of an upgrade, then the new plan", async () => {

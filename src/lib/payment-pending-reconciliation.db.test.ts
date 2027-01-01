@@ -315,7 +315,7 @@ async function courseProduct(vendorId: string) {
   });
   return product;
 }
-/** A course checkout whose promoter rate the checkout route froze at 10%. */
+/** A course checkout reached through the promoter's link, as created before A22-04 (its rate frozen at 10%). */
 async function courseCheckout(t: Tenant) {
   const product = await courseProduct(t.vendor.id);
   return checkout(t, { productId: product.id, metadata: { affiliateCommissionSnapshot: { affiliateId: t.affiliate.id, commissionRateBps: 1_000 } } });
@@ -448,17 +448,17 @@ describe("PayUni pending-payment reconciler (A-2 05)", () => {
     expect(await db.automationExecutionLog.count({ where: { vendorId: t.vendor.id, status: "completed" } })).toBe(3);
   });
 
-  it("books the promoter rate frozen at checkout, not the current one, for a course checkout (PAY-10)", async () => {
+  it("books no promoter commission for a course checkout, also one that froze a rate (A22-04)", async () => {
     const t = await tenant("frozen-rate");
     const c = await courseCheckout(t);
-    await db.affiliate.update({ where: { id: t.affiliate.id }, data: { commissionRateBps: 3_000 } });
     provider.answers.set(c.orderNumber, { kind: "paid", tradeNo: c.tradeNo });
 
     expect(await reconcile()).toMatchObject({ paid: 1, errors: 0 });
 
     const state = await outcome(t, c);
     expect(state.transaction.status).toBe("paid");
-    expect(state.commissions).toEqual([expect.objectContaining({ commissionRateBps: 1_000, commissionAmountCents: 200 })]);
+    expect(state.order.status).toBe("paid");
+    expect(state.commissions).toEqual([]);
   });
 
   it("binds every write to the payment's own vendor and leaves another tenant untouched", async () => {
@@ -1162,16 +1162,15 @@ describe("a paid event whose retries ran out during an outage (money audit 2026-
     expect(await db.auditLog.count({ where: { targetId: exhausted.id, action: { startsWith: "payment_webhook_exhausted_" } } })).toBe(2);
   });
 
-  it("re-books a course checkout with its frozen promoter rate when an administrator recovers it (PAY-10)", async () => {
+  it("books no promoter commission when an administrator recovers a course checkout (A22-04)", async () => {
     const t = await tenant("exhausted-frozen-rate");
     const c = await courseCheckout(t);
     const exhausted = await exhaustPaidNotify(c);
-    await db.affiliate.update({ where: { id: t.affiliate.id }, data: { commissionRateBps: 3_000 } });
 
     await expect(recoverExhaustedPaidWebhookEvent({ webhookEventId: exhausted.id, actorId: "platform-admin-synthetic" }))
       .resolves.toMatchObject({ status: "recovered" });
 
-    expect((await outcome(t, c)).commissions).toEqual([expect.objectContaining({ commissionRateBps: 1_000, commissionAmountCents: 200 })]);
+    expect((await outcome(t, c)).commissions).toEqual([]);
   });
 
   it("books the payment once when the reconciler, an administrator and a PayUni redelivery race", async () => {

@@ -1,6 +1,8 @@
 import { invoiceIssueAt, monthRange, taiwanDayStart } from "@/lib/billing";
 import { BillingCycleError, generateSettlementForVendor } from "@/lib/billing-cycle";
 import { getDb } from "@/lib/db";
+import { captureOperationalError } from "@/lib/monitoring";
+import { applyDuePlanChanges } from "@/lib/scheduled-plan-change";
 import { vendorIdsWithSettlementMoney } from "@/lib/settlement-money";
 import { DEFAULT_BILLING_CYCLE_DAY, SETTLEMENT_PLAN_ORDER, settlementMonthPlanWhere } from "@/lib/settlement-plan";
 
@@ -92,6 +94,13 @@ export async function runBillingCycleJob(
   options: BillingCycleJobOptions = {},
 ): Promise<BillingCycleJobResult> {
   const db = getDb();
+  // Cheaper plans that start with this month, before any plan is read (A22-03).
+  // A failure stops nothing: each vendor's settlement starts its own first.
+  try {
+    await applyDuePlanChanges(db, now, { vendorIds: options.vendorIds });
+  } catch (error) {
+    captureOperationalError(error, { source: "scheduled_plan_change", operation: "billing_cycle", status: "failed" });
+  }
   const monthKey = monthKeyForPreviousMonth(now);
   const { start, end } = monthRange(monthKey);
   const vendorScope = options.vendorIds ? { vendorId: { in: [...options.vendorIds] } } : {};

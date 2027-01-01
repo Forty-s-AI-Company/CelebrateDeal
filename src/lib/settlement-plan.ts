@@ -8,14 +8,16 @@ import { Prisma } from "@prisma/client";
  * stopped during the month is not its plan: its successor is, and when that
  * one was refunded the month has no plan, so nobody is billed a whole month
  * for the few days before the change (round 2 recheck, MAJOR-1). Only `active`
- * and `ended` were: every write of `ended` ends an `active` row. Two of the
- * three (payment-webhooks.ts, platform-plan-checkout.ts) do it in the
- * transaction that activates its successor. The third, `endBetaPlan`
+ * and `ended` were: every write of `ended` ends an `active` row. Three of the
+ * four (platform-payment-reconcile.ts, platform-plan-checkout.ts,
+ * scheduled-plan-change.ts) do it in the transaction that activates its
+ * successor. The fourth, `endBetaPlan`
  * (beta-plan-admin.ts), has no successor and needs no exception: the free beta
  * plan stays the plan of the months it covered to their end, and a month it
  * ended in has no plan, so that month's buyer payments are still settled and
  * paid out, without plan fees or an invoice. `pending_payment`,
- * `payment_failed` and `payment_superseded` never started, and a
+ * `payment_failed` and `payment_superseded` never started, `scheduled` starts
+ * next month (A22-03; it is started before its month is settled), and a
  * `payment_refunded` plan was paid back in full.
  *
  * Generation, the billing job, the lock check, the settlement pages and
@@ -55,6 +57,11 @@ export function settlementMonthPlan(db: Pick<Prisma.TransactionClient, "vendorSu
  */
 export function platformCollects(plan: { paymentMode: string } | null) {
   return plan === null || plan.paymentMode === "platform";
+}
+
+/** A22-06: who pays the students' course shares accrued in the month: whoever collected the money. */
+export function courseSharePayerOf(plan: { paymentMode: string } | null) {
+  return platformCollects(plan) ? "platform" as const : "merchant" as const;
 }
 
 /**

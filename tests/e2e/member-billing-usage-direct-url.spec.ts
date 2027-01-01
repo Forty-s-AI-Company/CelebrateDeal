@@ -516,7 +516,6 @@ test("active member is denied billing usage before finance queries or MFA", asyn
         "目前方案",
         "本月活動場次",
         "本月成交額",
-        "預估交易服務費",
         "用量紀錄",
       ],
     });
@@ -562,7 +561,6 @@ test("active member is denied billing usage before finance queries or MFA", asyn
       "目前方案",
       "本月活動場次",
       "本月成交額",
-      "預估交易服務費",
       "串流分鐘",
       "儲存分鐘",
       "點數",

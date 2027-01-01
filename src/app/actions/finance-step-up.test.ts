@@ -200,7 +200,7 @@ const ENTRIES: EntryCase[] = [
   {
     name: "recordCoursePayoutOutcomeAction",
     nextPath: "/admin/billing/course-payouts",
-    invoke: () => recordCoursePayoutOutcomeAction(form({ id: "course-payout-a", status: "paid", outcomeReference: "bank-ref-a" })),
+    invoke: () => recordCoursePayoutOutcomeAction(form({ membershipId: "membership-a", payoutId: "course-payout-a", status: "paid", outcomeReference: "bank-ref-a" })),
   },
   {
     name: "recordPlatformReferralPayoutOutcomeAction",

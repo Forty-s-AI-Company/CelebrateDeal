@@ -13,17 +13,20 @@ const mocks = vi.hoisted(() => ({
   requireVendorFinance: vi.fn(),
   getCsrfToken: vi.fn(),
   zeroAffiliatePayoutState: vi.fn(),
+  queryRaw: vi.fn(),
 }));
 
 vi.mock("@/lib/affiliate-payout-accounting", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/affiliate-payout-accounting")>()), zeroAffiliatePayoutState: mocks.zeroAffiliatePayoutState }));
 
 vi.mock("@/app/actions", () => ({ recordAffiliatePayoutOutcomeAction: vi.fn() }));
+vi.mock("@/app/actions/affiliate-commission-notice-actions", () => ({ dismissAffiliateCommissionVoidNoticeAction: vi.fn() }));
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
 vi.mock("@/components/csrf-field", () => ({
   CsrfField: () => <input type="hidden" name="_csrf" value="csrf-affiliate" />,
 }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
+    $queryRaw: mocks.queryRaw,
     affiliateCommission: { findMany: mocks.commissionFindMany, count: mocks.commissionCount },
     affiliateCommissionLedgerEntry: { aggregate: mocks.ledgerAggregate, groupBy: mocks.ledgerGroupBy, findMany: mocks.ledgerFindMany },
     affiliatePayout: { findMany: mocks.payoutFindMany },
@@ -84,6 +87,7 @@ beforeEach(() => {
   mocks.payoutPolicyFindUnique.mockResolvedValue(null);
   mocks.snapshotFindMany.mockResolvedValue([]);
   mocks.zeroAffiliatePayoutState.mockResolvedValue("closable");
+  mocks.queryRaw.mockResolvedValue([]);
 });
 
 afterEach(() => vi.unstubAllEnvs());
@@ -91,6 +95,20 @@ afterEach(() => vi.unstubAllEnvs());
 const exportedSnapshot = { id: "snapshot-current", payoutId: pendingPayout.id, status: "exported", netPayoutAmountCents: 399 };
 
 describe("/affiliates/commissions route", () => {
+  it("shows one closable notice per paid commission the platform voided, without the platform's reason (A22-05)", async () => {
+    expect(renderToStaticMarkup(await AffiliateCommissionsPage({}))).not.toContain("知道了");
+
+    mocks.queryRaw.mockResolvedValue([
+      { commissionId: "commission-1", affiliateName: "小明", orderNumber: "ORDER-1", amountCents: 50_000 },
+      { commissionId: "commission-2", affiliateName: null, orderNumber: null, amountCents: 12_300 },
+    ]);
+    const html = renderToStaticMarkup(await AffiliateCommissionsPage({}));
+    expect(html).toContain("平台已作廢一筆你付過的佣金：小明，訂單 ORDER-1，NT$500。這筆錢請自行和推廣者處理。");
+    expect(html).toContain("平台已作廢一筆你付過的佣金：未綁定推廣者，NT$123。這筆錢請自行和推廣者處理。");
+    expect(html).toContain('name="commissionId" value="commission-1"');
+    expect(html.match(/知道了/gu)).toHaveLength(2);
+  });
+
   it("requires the exported snapshot's exact net payment confirmation", async () => {
     mocks.payoutPolicyFindUnique.mockResolvedValue({ enabled: true });
     mocks.snapshotFindMany.mockResolvedValue([{ id: "snapshot-current", payoutId: pendingPayout.id, status: "exported", netPayoutAmountCents: 399 }]);

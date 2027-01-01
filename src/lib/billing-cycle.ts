@@ -12,6 +12,8 @@ import { UnsupportedCurrencyError } from "@/lib/checkout-currency";
 import { getDb } from "@/lib/db";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { billingOpenForMonth } from "@/lib/plan-fee-month";
+import { applyDuePlanChangeForVendor } from "@/lib/scheduled-plan-change";
+import { isRetryableTransactionConflict } from "@/lib/serializable-retry";
 import {
   assertSettlementInputsUnchanged,
   SettlementCarryForwardError,
@@ -407,6 +409,14 @@ export async function generateSettlementForVendor(
   });
   if (existingSettlement?.lockedAt) throw new BillingCycleError("locked");
 
+  // A22-03: the month belongs to the plan scheduled for it, also when no job started that plan yet.
+  try {
+    await applyDuePlanChangeForVendor(db, vendorId, now);
+  } catch (error) {
+    if (isRetryableTransactionConflict(error)) throw new BillingCycleError("conflict");
+    throw error;
+  }
+
   await upsertUsageSnapshot(vendorId, monthKey);
   let calculation: SettlementCalculation;
   try {
@@ -429,6 +439,8 @@ export async function generateSettlementForVendor(
     payoutableAmountCents: calculation.payoutableAmountCents,
     refundAmountCents: calculation.refundAmountCents,
     carriedInCents: calculation.carriedInCents,
+    coursePromoterShareCents: calculation.coursePromoterShareCents,
+    coursePromoterPayer: calculation.coursePromoterPayer,
     status: "draft",
   } as const;
   const expectedInvoiceAmounts = invoiceAmountSnapshot(calculation);

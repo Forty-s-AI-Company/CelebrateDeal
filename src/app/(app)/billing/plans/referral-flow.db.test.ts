@@ -526,7 +526,7 @@ describe("the closed-beta plan is not the vendor's first purchase (PostgreSQL, A
 
     const outcome = await choosePlan(paidPlan.id, renderedClickId(page));
     // Until the payment arrives the store keeps its beta minutes.
-    await expect(db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).resolves.toMatchObject({ billingPlanId: beta.id, streamMinutesLimit: 90_000 });
+    await expect(db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: vendor.id } })).resolves.toMatchObject({ billingPlanId: beta.id, streamMinutesLimit: 60_000 });
     const transaction = await payCheckout(vendor.id, outcome, FIRST_PAYMENT_CENTS);
 
     await expect(db.platformReferralCommission.findUniqueOrThrow({ where: { paymentTransactionId: transaction.id } }))

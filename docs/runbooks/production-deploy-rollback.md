@@ -212,6 +212,22 @@ GitHub Team 方案＋私人倉庫無法替 `production` environment 設 required
 2. 新部署 READY 並驗收後，owner 把 `PRODUCTION_ROLLBACK_NOT_BEFORE` 改成新部署的建立時間（Summary「新部署」那一行）。之後 workflow 會自動拒絕更早的部署，包括 `previous` 和部署失敗時的自動切回。
 
 - **回滾到 A21-04（2026-12-25，migration `20261225100000_payout_cancelled_status`）之前的版本時**：告訴平台財務，在新版重新部署前不要從「平台批次出款」下載匯款檔。舊版的檔案會列出批次內所有項目，包括已付款與已取消的，送交銀行會重複匯款。
+- **A22 之後的回滾界線**：A22（2026-12-29 的八項變更）以一個 commit 合進 master，回滾界線移到這個 commit。它帶的 `20261229110000_course_promoter_settlement` 登記為 `incompatible`，所以 A22 之前的 commit 不再是可回滾的目標（測試站 `staging-rollback-compat.mjs` 一律判 `BLOCKED_INCOMPATIBLE`）；A22 裡任何一項出問題都用 forward fix。萬一仍要回到 A22 之前，先做下面兩項檢查，都由 owner 決定：
+  1. **有課程銷售就不可回滾**（A22-06）。先查：
+     ```sql
+     SELECT count(*) FROM "CourseCommissionAllocation";
+     ```
+     不是 0 就不要退：舊程式會讓學生那份退款留在平台，新程式記錄課程出款也會一直回 `conflict`。真的要退，照 `docs/codex-goal/PRISMA_INVARIANTS.md`〈A22-06 退版〉：退版期間停用課程商品的退款，重新部署新程式後、產生或鎖定任何月結之前，三個唯讀查詢都要是 0 列。
+  2. **有預約中的較便宜方案時，回滾前二選一**（A22-03）。舊程式不會讓 `scheduled` 的方案生效，商家也看不到預約。先唯讀查出受影響的列：
+     ```sql
+     -- 預約中的方案（新流程沒有付款）
+     SELECT s."id", s."vendorId", s."planId", s."startedAt" FROM "VendorSubscription" s WHERE s."status" = 'scheduled' ORDER BY s."startedAt";
+     -- 其中已收款的（規則上線前的結帳單）
+     SELECT s."id", s."vendorId", p."id" AS "paymentTransactionId", p."grossAmountCents", p."status"
+     FROM "VendorSubscription" s JOIN "PaymentTransaction" p ON p."vendorId" = s."vendorId" AND p."metadata"->>'platformSubscriptionId' = s."id"
+     WHERE s."status" = 'scheduled' AND p."paymentMode" = 'platform' AND p."status" IN ('paid', 'partially_refunded');
+     ```
+     有列時，回滾前二選一並記錄：(1) 每月 1 日由平台人員手動生效：結束舊方案、啟用預約、更新 `VendorUsageLimit` 額度，時間一律用預定的 1 日 00:00 UTC；或 (2) 改成 `schedule_cancelled` 並逐一通知商家「這次更換沒有生效」。已收款的列不論選哪一種，未生效的那筆款項由財務退款。
 
 ### 5.2 正式網址狀態不明時
 

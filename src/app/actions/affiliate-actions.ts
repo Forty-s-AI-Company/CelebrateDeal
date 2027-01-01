@@ -64,7 +64,10 @@ export async function upsertAffiliateAction(formData: FormData) {
   };
 
   if (id) {
+    const before = await getDb().affiliate.findFirst({ where: { id, vendorId: vendor.id }, select: { isActive: true } });
     await getDb().affiliate.update({ where: { id, vendorId: vendor.id }, data });
+    // The list page says what stops and what is still paid, from its own read.
+    if (before?.isActive && !data.isActive) redirect(`/affiliates?deactivated=${encodeURIComponent(id)}`);
   } else {
     await getDb().affiliate.create({ data: { ...data, vendorId: vendor.id } });
   }

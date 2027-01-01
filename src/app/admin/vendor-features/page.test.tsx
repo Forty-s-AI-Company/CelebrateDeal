@@ -178,7 +178,7 @@ describe("/admin/vendor-features plan and live minutes (A21-05)", () => {
     expect(html).toContain("全部商家中有 140 家還沒有方案");
     const card = planCard(html, "vendor-1");
     expect(card).toContain("沒有方案，直播分鐘不設上限。本月已用 2 分鐘。");
-    expect(card).toContain("套用封測方案（每月 90,000 分鐘）");
+    expect(card).toContain("套用封測方案（每月 60,000 分鐘）");
     expect(card).not.toContain("結束封測方案");
     mocks.withoutPlan.mockResolvedValue(0);
     expect(await render({})).toContain("全部商家都已經有方案");
@@ -190,14 +190,14 @@ describe("/admin/vendor-features plan and live minutes (A21-05)", () => {
       { vendorId: "vendor-2", plan: { name: "Growth", code: "growth" } },
     ]);
     mocks.limits.mockResolvedValue([
-      { vendorId: "vendor-1", entitlementStatus: "active", streamMinutesLimit: 90_000, streamMinutesUsed: 0, resetAt: nextMonth() },
-      { vendorId: "vendor-2", entitlementStatus: "active", streamMinutesLimit: 90_000, streamMinutesUsed: 0, resetAt: nextMonth() },
+      { vendorId: "vendor-1", entitlementStatus: "active", streamMinutesLimit: 60_000, streamMinutesUsed: 0, resetAt: nextMonth() },
+      { vendorId: "vendor-2", entitlementStatus: "active", streamMinutesLimit: 60_000, streamMinutesUsed: 0, resetAt: nextMonth() },
     ]);
-    mocks.counters.mockResolvedValue([{ vendorId: "vendor-1", watchSeconds: 1_234 * 60 }, { vendorId: "vendor-2", watchSeconds: 90_000 * 60 }]);
+    mocks.counters.mockResolvedValue([{ vendorId: "vendor-1", watchSeconds: 1_234 * 60 }, { vendorId: "vendor-2", watchSeconds: 60_000 * 60 }]);
     const html = await render({});
     const beta = planCard(html, "vendor-1");
     expect(beta).toContain("封測方案（Growth 額度）");
-    expect(beta).toContain("90,000 分鐘");
+    expect(beta).toContain("60,000 分鐘");
     expect(beta).toContain("1,234 分鐘");
     expect(beta).toContain("結束後直播分鐘不設上限");
     expect(beta).toMatch(/<textarea[^>]*name="reason"[^>]*required/u);
@@ -209,7 +209,7 @@ describe("/admin/vendor-features plan and live minutes (A21-05)", () => {
   });
 
   it("does not call a refunded vendor unlimited, and warns when applying would stop playback at once", async () => {
-    mocks.limits.mockResolvedValue([{ vendorId: "vendor-1", entitlementStatus: "revoked", streamMinutesLimit: 90_000, streamMinutesUsed: 0, resetAt: nextMonth() }]);
+    mocks.limits.mockResolvedValue([{ vendorId: "vendor-1", entitlementStatus: "revoked", streamMinutesLimit: 60_000, streamMinutesUsed: 0, resetAt: nextMonth() }]);
     mocks.counters.mockResolvedValue([{ vendorId: "vendor-2", watchSeconds: 95_000 * 60 }]);
     const html = await render({});
     expect(planCard(html, "vendor-1")).toContain("方案付款已全額退款，直播目前停止播放。");

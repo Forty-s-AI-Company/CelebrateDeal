@@ -102,6 +102,16 @@ describe("/billing/invoices/[invoiceId] route", () => {
     expect(html).not.toContain("must-not-render");
   });
 
+  it("does not list a cancelled platform fee that is 0 (A22-01)", async () => {
+    mocks.invoiceFindFirst.mockResolvedValue({ ...invoice, overflowFeeCents: 0, paymentServiceFeeCents: 0, transactionServiceFeeCents: 0, affiliateManagementFeeCents: 0 });
+
+    const html = renderToStaticMarkup(await InvoiceDetailPage({ params: Promise.resolve({ invoiceId: invoice.id }) }));
+
+    expect(html).toContain("平台月費");
+    expect(html).toContain("超額用量費");
+    for (const label of ["金流服務費", "交易服務費", "聯盟結算管理費"]) expect(html).not.toContain(label);
+  });
+
   it.each([
     ["issued", "帳單明細", "待付款"],
     ["overdue", "帳單明細", "已逾期"],

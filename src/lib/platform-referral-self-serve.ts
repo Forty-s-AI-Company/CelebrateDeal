@@ -1,6 +1,7 @@
 import { randomInt } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { GIVEN_UP_PLATFORM_SUBSCRIPTION_STATUSES } from "@/lib/platform-referral";
+import { platformReferralPayoutCorrections } from "@/lib/platform-referral-payout";
 import { selfServeReferralCommissionRateBps } from "@/lib/platform-referral-program";
 import { loadPlatformReferralLevels, type PlatformReferralLevel } from "@/lib/platform-referral-tier";
 
@@ -129,7 +130,7 @@ export type PlatformReferralDashboard = {
   referredVendorCount: number;
   /** Vendors with at least one commission that was not fully refunded, charged back or voided (m-4). */
   paidVendorCount: number;
-  /** TWD only. */
+  /** TWD only. `paid` is what was really transferred, so an amount refunded after its payout is in `paid` and in `reversed`. */
   totals: Record<PlatformReferralCommissionDisplayStatus, number>;
   /** Commissions in another currency: listed in the details, left out of the totals. */
   otherCurrencyCommissionCount: number;
@@ -138,12 +139,11 @@ export type PlatformReferralDashboard = {
 };
 
 /**
- * Display status of one commission. The payout status is the owner's payout
- * for the commission's month: the payout read model is per owner and month
- * and keeps no link to single commissions (docs/domain-workflows.md, known
- * limitation n-3); a month that is batched or paid takes no new
- * commissions (a batch is only made once the month is over; a later change is
- * left out by syncPlatformReferralPayoutsForMonth and listed for finance).
+ * Status of one commission by the owner's payout for its month: the payout
+ * read model is per owner and month and keeps no link to single commissions
+ * (docs/domain-workflows.md, known limitation n-3). A commission that arrives
+ * after its month was paid is paid with a later month (A22-05), which this
+ * cannot see: loadPlatformReferralDashboard corrects it.
  */
 const DISPLAY_STATUS_SQL = Prisma.sql`
   CASE
@@ -175,6 +175,8 @@ type DetailRow = {
   net: bigint;
   reversed: bigint;
   bucket: PlatformReferralCommissionDisplayStatus;
+  /** Recorded after its month's payout was paid. */
+  late: boolean | null;
   disputeOpen: boolean;
 };
 
@@ -187,7 +189,7 @@ type DetailRow = {
  * many there are: no names, emails, phones or vendor ids.
  */
 export async function loadPlatformReferralDashboard(db: DashboardDb, userId: string, now = new Date()): Promise<PlatformReferralDashboard> {
-  const [code, referredRows, paidRows, totalsRows, detailRows] = await Promise.all([
+  const [code, referredRows, paidRows, totalsRows, detailRows, corrections] = await Promise.all([
     findSelfServePlatformReferralCode(db, userId),
     db.$queryRaw<{ count: number }[]>(Prisma.sql`
       SELECT COUNT(DISTINCT s."vendorId")::int AS "count"
@@ -208,7 +210,7 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
       GROUP BY 1, 2`),
     db.$queryRaw<DetailRow[]>(Prisma.sql`
       SELECT per."id", c."kind", per."monthKey", c."serviceMonthKey", per."currency", c."commissionAmountCents",
-        per."net", per."reversed", ${DISPLAY_STATUS_SQL} AS "bucket",
+        per."net", per."reversed", ${DISPLAY_STATUS_SQL} AS "bucket", c."createdAt" > p."paidAt" AS "late",
         EXISTS (
           SELECT 1 FROM "PlatformReferralCommissionLedgerEntry" o
           WHERE o."platformReferralCommissionId" = per."id" AND o."entryType" = 'dispute_opened'
@@ -223,6 +225,7 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
       LEFT JOIN "PlatformReferralPayout" p ON p."ownerUserId" = ${userId} AND p."monthKey" = per."monthKey"
       ORDER BY c."createdAt" DESC, c."id" DESC
       LIMIT ${PLATFORM_REFERRAL_DETAIL_LIMIT}`),
+    platformReferralPayoutCorrections(db, userId),
   ]);
 
   const totals: Record<PlatformReferralCommissionDisplayStatus, number> = { recorded: 0, processing: 0, paid: 0, reversed: 0 };
@@ -239,10 +242,13 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
     totals.reversed += Number(row.reversedCents);
   }
 
+  for (const status of ["recorded", "processing", "paid"] as const) totals[status] += corrections[status];
+
   const level = code ? (await loadPlatformReferralLevels(db, { ownerUserIds: [userId], now })).get(userId) ?? null : null;
   const rows: PlatformReferralCommissionRow[] = detailRows.map((row) => {
     const netCents = Math.max(0, Number(row.net));
     const reversedCents = Number(row.reversed);
+    const status = row.bucket === "paid" && row.late && corrections.unpaidLateMonths.has(row.monthKey) ? "recorded" : row.bucket;
     return {
       id: row.id,
       kind: row.kind === "renewal" || row.kind === "plan_change" ? row.kind : "first_payment",
@@ -252,7 +258,7 @@ export async function loadPlatformReferralDashboard(db: DashboardDb, userId: str
       originalCents: row.commissionAmountCents,
       netCents,
       reversedCents,
-      status: row.bucket,
+      status,
       partiallyReversed: row.bucket !== "reversed" && reversedCents > 0,
       disputeOpen: row.disputeOpen,
     };

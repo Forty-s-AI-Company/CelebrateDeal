@@ -4,10 +4,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireVendorFinance: vi.fn(),
   payoutFindMany: vi.fn(),
+  payoutAggregate: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireVendorFinance: mocks.requireVendorFinance }));
-vi.mock("@/lib/db", () => ({ getDb: () => ({ coursePayout: { findMany: mocks.payoutFindMany } }) }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({ coursePayout: { findMany: mocks.payoutFindMany, aggregate: mocks.payoutAggregate } }) }));
 
 import MerchantCoursePayoutsPage from "./page";
 
@@ -16,6 +17,8 @@ const payout = {
   vendorId: "vendor-current",
   recipientMembershipId: "recipient-f",
   monthKey: "2026-07",
+  recipientRole: "promoter",
+  payer: "platform",
   commissionAmountCents: 500,
   adjustmentAmountCents: -100,
   finalAmountCents: 400,
@@ -32,6 +35,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireVendorFinance.mockResolvedValue({ vendor: { id: "vendor-current" } });
   mocks.payoutFindMany.mockResolvedValue([payout]);
+  mocks.payoutAggregate.mockResolvedValue({ _sum: { finalAmountCents: null } });
 });
 
 describe("/billing/course-payouts", () => {
@@ -61,8 +65,28 @@ describe("/billing/course-payouts", () => {
     expect(html).toContain("$86");
     expect(html).toContain("$4");
     expect(html).toContain('href="/billing/course-payouts/payout-current"');
+    expect(html).toContain("由平台付款");
+    expect(html).toContain("待處理");
     expect(html).not.toContain("記錄已付款");
     expect(html).not.toContain("記錄作廢");
     expect(html).not.toContain("<form");
+  });
+
+  it("says who pays each share, and never calls a teacher's or a merchant-paid share pending or paid (A22-06)", async () => {
+    mocks.payoutFindMany.mockResolvedValue([
+      { ...payout, id: "teacher", recipientRole: "content_owner", payer: "settlement", finalAmountCents: 90_000 },
+      { ...payout, id: "byo-student", payer: "merchant", finalAmountCents: 12_300 },
+      { ...payout, id: "old-row", recipientRole: null, payer: null, finalAmountCents: 45_600 },
+    ]);
+    mocks.payoutAggregate.mockImplementation(async ({ where }: { where: { payer: string; status?: string } }) => ({ _sum: { finalAmountCents: where.payer === "merchant" ? 12_300 : null } }));
+    const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
+    expect(mocks.payoutAggregate).toHaveBeenCalledWith({ where: { vendorId: "vendor-current", recipientRole: "promoter", payer: "platform", status: "pending" }, _sum: { finalAmountCents: true } });
+    expect(mocks.payoutAggregate).toHaveBeenCalledWith({ where: { vendorId: "vendor-current", recipientRole: "promoter", payer: "merchant" }, _sum: { finalAmountCents: true } });
+    expect(html).toContain("隨商家月結撥款");
+    expect(html).toContain("由商家付款");
+    expect(html).not.toContain("待處理");
+    expect(html).not.toContain("已付款");
+    expect(html).toMatch(/學生分潤，平台待付<\/p><p[^>]*>NT\$0</u);
+    expect(html).toMatch(/學生分潤累計，由商家付款<\/p><p[^>]*>NT\$123</u);
   });
 });

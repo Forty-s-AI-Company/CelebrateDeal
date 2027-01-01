@@ -6,7 +6,10 @@ const mocks = vi.hoisted(() => ({
   releaseExpiredInventoryReservations: vi.fn(),
   reportInventoryHoldBacklogAlert: vi.fn(),
   runPaymentPaidAutomationCatchup: vi.fn(),
+  applyDuePlanChanges: vi.fn(),
 }));
+vi.mock("@/lib/db", () => ({ getDb: () => ({}) }));
+vi.mock("@/lib/scheduled-plan-change", () => ({ applyDuePlanChanges: mocks.applyDuePlanChanges }));
 
 vi.mock("@/lib/webhook-retry", () => ({
   processDueWebhookRetries: mocks.processDueWebhookRetries,
@@ -29,6 +32,7 @@ import { GET, POST } from "./route";
 
 const jobSecret = "test-fixture-job-secret";
 const CATCHUP = { candidates: 0, examined: 0, completed: 0, skipped: 0, failed: 0, duplicate: 0, notApplicable: 0, errors: 0 };
+const PLAN_CHANGES = { applied: 0, notApplied: 0, failed: 0, left: 0 };
 
 function request(authorization?: string) {
   return new Request("https://app.example.test/api/jobs/webhook-retry", {
@@ -43,6 +47,7 @@ beforeEach(() => {
   mocks.releaseExpiredInventoryReservations.mockResolvedValue({ examined: 0, released: 0, committed: 0 });
   mocks.processDueWebhookRetries.mockResolvedValue([]);
   mocks.runPaymentPaidAutomationCatchup.mockResolvedValue(CATCHUP);
+  mocks.applyDuePlanChanges.mockResolvedValue(PLAN_CHANGES);
 });
 
 afterEach(() => {
@@ -85,6 +90,7 @@ describe("POST /api/jobs/webhook-retry", () => {
       inventoryUnavailable: 0,
       results,
       paymentPaidCatchup: CATCHUP,
+      planChanges: PLAN_CHANGES,
     });
     expect(mocks.runPaymentPaidAutomationCatchup).toHaveBeenCalledOnce();
     expect(mocks.processDueWebhookRetries).toHaveBeenCalledBefore(mocks.runPaymentPaidAutomationCatchup);
@@ -148,6 +154,7 @@ describe("POST /api/jobs/webhook-retry", () => {
       inventoryUnavailable: 0,
       results: [{ status: "processed" }],
       paymentPaidCatchup: CATCHUP,
+      planChanges: PLAN_CHANGES,
       failures: ["inventory_cleanup"],
     });
     expect(JSON.stringify(body)).not.toContain("test-fixture-secret");
@@ -180,6 +187,7 @@ describe("POST /api/jobs/webhook-retry", () => {
       inventoryUnavailable: 0,
       results: [],
       paymentPaidCatchup: CATCHUP,
+      planChanges: PLAN_CHANGES,
       failures: ["webhook_retry"],
     });
     // The catch-up still runs when webhook recovery failed.
@@ -217,6 +225,7 @@ describe("POST /api/jobs/webhook-retry", () => {
       inventoryUnavailable: 0,
       results: [],
       paymentPaidCatchup: CATCHUP,
+      planChanges: PLAN_CHANGES,
       failures: ["inventory_cleanup", "webhook_retry"],
     });
   });
@@ -247,6 +256,7 @@ describe("POST /api/jobs/webhook-retry", () => {
       inventoryUnavailable: 0,
       results,
       paymentPaidCatchup: { failed: true },
+      planChanges: PLAN_CHANGES,
     });
     expect(JSON.stringify(body)).not.toContain("test-fixture-secret");
     expect(JSON.stringify(body)).not.toContain("order-private-id");
@@ -343,6 +353,7 @@ describe("POST /api/jobs/webhook-retry", () => {
       inventoryUnavailable: 0,
       results: [{ status: "unknown" }],
       paymentPaidCatchup: CATCHUP,
+      planChanges: PLAN_CHANGES,
       failures: ["inventory_cleanup"],
     });
   });

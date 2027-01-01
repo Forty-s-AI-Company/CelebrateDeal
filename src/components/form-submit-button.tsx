@@ -14,6 +14,8 @@ type FormSubmitButtonProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "chil
   confirmMessage?: string;
   /** Red confirm button in the in-page confirmation (use for destructive actions). */
   confirmDestructive?: boolean;
+  /** The confirm button's text in that confirmation (default 確認). */
+  confirmLabel?: string;
   className?: string;
 };
 
@@ -27,6 +29,7 @@ export function FormSubmitButton({
   pendingOverride = false,
   confirmMessage,
   confirmDestructive = false,
+  confirmLabel,
   className,
   disabled = false,
   type = "submit",
@@ -77,7 +80,7 @@ export function FormSubmitButton({
           // same button is submitted so its name, value and formAction stay
           // intact. Cancelling does nothing at all.
           event.preventDefault();
-          confirm({ message: confirmMessage!, destructive: confirmDestructive }, () => {
+          confirm({ message: confirmMessage!, destructive: confirmDestructive, confirmLabel }, () => {
             onClick?.(event);
             if (type === "submit" && form) form.requestSubmit(button);
           }, button);

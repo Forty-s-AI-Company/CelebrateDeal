@@ -30,6 +30,8 @@ import {
   withVoucherLineNotification,
 } from "@/lib/automation-line-push-policy";
 import { reportCancelledRuleLockWait } from "@/lib/automation-rule-lock";
+import { AUTOMATION_STEP_EMAIL_TRIGGER } from "@/lib/automation-email-trigger";
+import { isLimitDeferredCode } from "@/lib/email-delivery-limits";
 import { revealCommerceOrderPii } from "@/lib/commerce-order-pii";
 import { automationCustomerKeyHash } from "@/lib/customer-key-hash";
 import { getDb } from "@/lib/db";
@@ -41,12 +43,14 @@ import {
   automationRunStoppedByPurchase,
   cancelLeasedRun,
   DELAYED_STEP_LEASE_MS,
-  DELAYED_STEP_STALE_AFTER_MS,
+  isDelayedStepStale,
   LeaseLostError,
   leaseWhere,
+  previousStepWaitUntil,
   processDueDelayedStepRuns,
   reportDelayedStepFailure,
   sequenceRuntimeProblem,
+  staleDelayedStepSql,
   utcTimestamp,
   type AutomationRunProcessor,
   type DelayedStepResult,
@@ -372,15 +376,87 @@ async function settleRun(
         orderBy: { delayMinutes: "asc" },
         select: { delayMinutes: true },
       });
+      // A22-02: a step that ran or was skipped, or a finished run, keeps no monthly-limit hold; a step only rescheduled keeps it.
+      const hold = next && cursorDelayMinutes === lease.cursorDelayMinutes ? {} : { monthlyLimitHeldAt: null };
       const data: Prisma.DelayedStepRunUpdateManyMutationInput = next
-        ? { cursorDelayMinutes, nextRunAt: new Date(run.anchorAt.getTime() + next.delayMinutes * 60_000), claimedAt: null, attemptCount: 0 }
-        : { cursorDelayMinutes, status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0 };
+        ? { cursorDelayMinutes, nextRunAt: new Date(run.anchorAt.getTime() + next.delayMinutes * 60_000), claimedAt: null, attemptCount: 0, ...hold }
+        : { cursorDelayMinutes, status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0, ...hold };
       const updated = await tx.delayedStepRun.updateMany({ where: leaseWhere(lease), data });
       if (updated.count !== 1) throw new LeaseLostError();
     });
     return { runId: lease.id, status, ...(emailsQueued > 0 ? { emailsQueued } : {}) };
   } catch (error) {
     if (error instanceof LeaseLostError) return { runId: lease.id, status: "claimed_elsewhere", ...(emailsQueued > 0 ? { emailsQueued } : {}) };
+    if (error instanceof RuleGoneError) return cancelLeasedRun(db, lease, "definition_deleted");
+    throw error;
+  }
+}
+
+/** Every action of the step sends an e-mail. */
+function automationStepOnlySendsEmail(actions: unknown) {
+  return Array.isArray(actions) && actions.length > 0 && automationStepEmailCount(actions) === actions.length;
+}
+
+/**
+ * A queued, failed or sending e-mail of an earlier step of this run (never the
+ * step's own, which a retry resumes). Recheck NIT-N6: the step logs are found
+ * by their exact event ids, one per other step of the rule, so the
+ * (vendorId, eventId) index is used; a prefix match cannot use it under the
+ * database's collation.
+ */
+async function unsentEarlierStepEmail(db: Database, vendorId: string, ruleId: string, runId: string, stepId: string) {
+  const steps = await db.automationRuleStep.findMany({ where: { vendorId, ruleId, id: { not: stepId } }, select: { id: true } });
+  if (steps.length === 0) return null;
+  const logs = await db.automationExecutionLog.findMany({
+    where: { vendorId, ruleId, eventId: { in: steps.map((other) => automationStepEventId(runId, other.id)) } },
+    select: { id: true },
+  });
+  if (logs.length === 0) return null;
+  return db.emailDelivery.findFirst({
+    where: {
+      vendorId,
+      trigger: AUTOMATION_STEP_EMAIL_TRIGGER,
+      status: { in: ["queued", "failed", "sending"] },
+      // automationStepEmailIdempotencyKey(log.id, n) for any n.
+      OR: logs.map((log) => ({ idempotencyKey: { startsWith: `automation-step-email/${log.id}/` } })),
+    },
+    select: { nextAttemptAt: true, lastErrorCode: true },
+  });
+}
+
+/**
+ * When a step that mails waits for an earlier step e-mail of its run: the time
+ * to look again, or null when it goes on. A mixed step does not wait for an
+ * e-mail a limit holds (A22-02 recheck MAJOR-1).
+ */
+async function earlierStepEmailWait(
+  db: Database,
+  vendorId: string,
+  ruleId: string,
+  runId: string,
+  step: { id: string; actions: unknown },
+  now: Date,
+) {
+  const previous = await unsentEarlierStepEmail(db, vendorId, ruleId, runId, step.id);
+  if (!previous) return null;
+  if (!automationStepOnlySendsEmail(step.actions) && isLimitDeferredCode(previous.lastErrorCode)) return null;
+  return previousStepWaitUntil(previous, now);
+}
+
+/** Keeps the cursor and waits, without using an attempt; the rule is read FOR SHARE like settleRun does. */
+async function waitForEarlierStepEmail(db: Database, lease: Lease, ruleId: string, nextRunAt: Date): Promise<DelayedStepResult> {
+  try {
+    await db.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "AutomationRule" WHERE "id" = ${ruleId} AND "vendorId" = ${lease.vendorId} FOR SHARE
+      `;
+      if (locked.length === 0) throw new RuleGoneError();
+      const waiting = await tx.delayedStepRun.updateMany({ where: leaseWhere(lease), data: { nextRunAt, claimedAt: null, attemptCount: 0 } });
+      if (waiting.count !== 1) throw new LeaseLostError();
+    });
+    return { runId: lease.id, status: "waiting_previous" };
+  } catch (error) {
+    if (error instanceof LeaseLostError) return { runId: lease.id, status: "claimed_elsewhere" };
     if (error instanceof RuleGoneError) return cancelLeasedRun(db, lease, "definition_deleted");
     throw error;
   }
@@ -429,7 +505,7 @@ export async function processClaimedAutomationRun(
 ): Promise<DelayedStepResult> {
   const run = await db.delayedStepRun.findFirst({
     where: { id: lease.id, vendorId: lease.vendorId, status: "active", automationRuleId: { not: null } },
-    select: { id: true, anchorAt: true, automationRuleId: true, formSubmissionId: true, consultationBookingId: true, commerceOrderId: true, subjectKeyHash: true },
+    select: { id: true, anchorAt: true, monthlyLimitHeldAt: true, automationRuleId: true, formSubmissionId: true, consultationBookingId: true, commerceOrderId: true, subjectKeyHash: true },
   });
   if (!run?.automationRuleId) return { runId: lease.id, status: "claimed_elsewhere" };
   // The CHECK guarantees the customer key; without it no tag could be written.
@@ -478,7 +554,8 @@ export async function processClaimedAutomationRun(
   const dueAt = new Date(run.anchorAt.getTime() + step.delayMinutes * 60_000);
   // The step moved later (or an earlier one was switched off): wait for it.
   if (dueAt > now) return settleRun(db, lease, settle, lease.cursorDelayMinutes, "rescheduled");
-  if (now.getTime() - dueAt.getTime() > DELAYED_STEP_STALE_AFTER_MS) return settleRun(db, lease, settle, step.delayMinutes, "skipped_stale");
+  // A22-02 recheck MINOR-1: a step the monthly limit held gets 7 days, not 24 hours.
+  if (isDelayedStepStale(dueAt, run.monthlyLimitHeldAt, now)) return settleRun(db, lease, settle, step.delayMinutes, "skipped_stale");
   if (!parseAutomationRule({ id: rule.id, condition: step.condition, actions: step.actions })) {
     // Stored outside the current schema: retrying cannot fix it.
     reportDelayedStepFailure(new Error("Stored automation step does not parse."), "automation_step_invalid", "skipped");
@@ -493,6 +570,13 @@ export async function processClaimedAutomationRun(
   const plannedEmails = await plannedAutomationStepEmailCount(db, {
     vendorId: lease.vendorId, ruleId: rule.id, runId: run.id, stepId: step.id, condition: step.condition, actions: step.actions,
   });
+  // A22-02 review MINOR-2: like a sequence, a step that mails waits while an
+  // earlier step e-mail of this run is unsent, so held mail never goes out in
+  // a burst. Steps without an e-mail do not wait. Recheck MAJOR-1: a mixed
+  // step (LINE, tags, vouchers with an e-mail) does not wait for an e-mail a
+  // limit holds: its other actions run, and the dispatch holds its e-mail.
+  const waitUntil = plannedEmails > 0 ? await earlierStepEmailWait(db, lease.vendorId, rule.id, run.id, step, now) : null;
+  if (waitUntil) return waitForEarlierStepEmail(db, lease, rule.id, waitUntil);
   if (plannedEmails > emailRoom) return releaseLease(db, lease, "waiting_capacity");
 
   const event = stepEvent(lease.vendorId, rule.trigger, automationStepEventId(run.id, step.id), run.subjectKeyHash, subject);
@@ -548,7 +632,6 @@ export async function processClaimedAutomationRun(
  * merchant save (rule FOR UPDATE) and this pass never interleave.
  */
 export async function skipStaleAutomationSteps(db: Database, now: Date, vendorId: string | undefined, pastDeadline: () => boolean, maxPasses: number) {
-  const staleBefore = new Date(now.getTime() - DELAYED_STEP_STALE_AFTER_MS);
   const leaseCutoff = new Date(now.getTime() - DELAYED_STEP_LEASE_MS);
   const triggers = [...DELAYED_STEP_AUTOMATION_TRIGGERS] as string[];
   let skipped = 0;
@@ -592,6 +675,7 @@ export async function skipStaleAutomationSteps(db: Database, now: Date, vendorId
       )
       UPDATE "DelayedStepRun" AS r
       SET "cursorDelayMinutes" = due."nextDelay",
+          "monthlyLimitHeldAt" = NULL,
           "nextRunAt" = COALESCE(
             r."anchorAt" + make_interval(mins => (
               SELECT MIN(s."delayMinutes") FROM "AutomationRuleStep" s
@@ -606,7 +690,7 @@ export async function skipStaleAutomationSteps(db: Database, now: Date, vendorId
       WHERE r."id" = due."id"
         AND r."status" = 'active'
         AND due."nextDelay" IS NOT NULL
-        AND r."anchorAt" + make_interval(mins => due."nextDelay") < ${utcTimestamp(staleBefore)}
+        AND ${staleDelayedStepSql(Prisma.sql`(r."anchorAt" + make_interval(mins => due."nextDelay"))`, now)}
     `;
     });
     skipped += updated;
