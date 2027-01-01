@@ -1652,7 +1652,7 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 
 ## 2026-12-29 方案價格、額度、內含寄信，取消三項平台費用（A22-01）
 
-- `20261229100000_billing_plan_prices_and_emails`：forward-only，交易層級 `lock_timeout = 5s`。`BillingPlan` 新增 `includedEmails INTEGER NOT NULL DEFAULT 0`：每月內含寄信數，0 = 不限，和 `VendorUsageLimit` 的 0 相同。沒有新 model。這個 migration 本身不限制寄信。
+- `20261229100000_billing_plan_prices_and_emails`：forward-only，交易層級 `lock_timeout = 5s`。`BillingPlan` 新增 `includedEmails INTEGER NOT NULL DEFAULT 0`：每月內含寄信數，0 = 不限，和 `VendorUsageLimit` 的 0 相同。沒有新 model。這個 migration 本身不限制寄信；A22-02 起依此欄位限制行銷信。
 - 資料更新（依 `code`，`starter`／`growth`／`team-pro`／`beta-growth`）：月費、觀看、儲存、寄信；活動、推廣者、點數與超量單價不變。說明文字只在仍是原本 seed 文字時才換。
 - **所有**方案列（含 `staging-payuni-*` 與 Sandbox 測試方案）的 `paymentServiceFeeCents`、`transactionFeeRateBps`、`affiliateManagementFeeCents` 都是 0；測試方案的價格與額度不變。欄位保留，舊月結與舊帳單仍可重算、顯示。
 - `VendorUsageLimit` 是方案額度的複製：觀看與儲存上限各自比對，等於方案舊額度才換成新額度；不相等視為人工調整，不動。`revoked` 的列也同步，仍是 `revoked`。這一步在更新方案之前執行，因為要和舊額度比對。
@@ -1667,7 +1667,7 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 
 - 沒有新增 model、欄位或 migration。`VendorSubscription.status`（自由字串，沒有 CHECK）多兩個值：`scheduled`（預約下個月生效，`startedAt` = 該月 1 日 00:00 UTC，`endedAt` 為空）與 `schedule_cancelled`（取消，`endedAt` = 取消時間）。
 - 不變量：
-  - 讀方案的地方只認 `active`／`ended`（月結、額度、推薦、報表）或 `pending_payment`／`payment_failed`／`payment_superseded`（結帳），所以兩個新值在生效前沒有作用。
+  - 讀方案的地方只認 `active`／`ended`（月結、額度、推薦、報表）或 `pending_payment`／`payment_failed`／`payment_superseded`（結帳），寄信上限另讀 `payment_refunded`（A22-02），所以兩個新值在生效前沒有作用（寄信上限由 `src/lib/email-monthly-limit.db.test.ts` 鎖住）。
   - 每個商家最多一筆 `scheduled`：建立前先在同一個 Serializable 交易取消舊的。
   - 生效時舊方案 `endedAt` 與新方案 `startedAt` 都等於預定的 1 日，不是執行時間（`src/lib/scheduled-plan-change.ts`）。
   - 一筆 `scheduled` 只在當時還有有效的付費方案、而且目標方案仍 `isActive` 時才會變成 `active`。

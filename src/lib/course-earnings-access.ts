@@ -1,5 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 
+import { ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE } from "@/lib/course-active-promoter";
 import { readCourseEarnings, type CourseEarnings } from "@/lib/course-earnings";
 import { isFeatureEnabled } from "@/lib/feature-gates";
 import { isVendorPartnerRole } from "@/lib/vendor-roles";
@@ -13,17 +14,20 @@ import { ACTIVE_VENDOR_WHERE } from "@/lib/vendor-suspension-state";
 
 /**
  * The card's totals, or null when this member has no card: not in a sales team,
- * or neither an active promoter nor anyone who ever earned a course share. The
- * merchant's owner is put into every team they create, so for the owner only an
- * earned share counts.
+ * or neither an active promoter nor anyone who ever earned a course share. An
+ * active promoter is the one the payment webhook may still pay (A22-04: a bound
+ * promoter account that is switched off earns nothing more). The merchant's
+ * owner is put into every team they create, so for the owner only an earned
+ * share counts.
  */
 export async function readCourseEarningsCardTotals(
   db: Parameters<typeof readCourseEarnings>[0],
   { vendorId, vendorMemberId, role }: { vendorId: string; vendorMemberId: string; role: string },
 ): Promise<CourseEarnings["totals"] | null> {
-  const memberships = await db.teamMembership.findMany({ where: { vendorId, vendorMemberId }, select: { id: true, status: true, leftAt: true } });
+  const memberships = await db.teamMembership.findMany({ where: { vendorId, vendorMemberId }, select: { id: true } });
   if (!memberships.length) return null;
-  const activePromoter = role !== "owner" && memberships.some((membership) => membership.status === "ACTIVE" && membership.leftAt === null);
+  const activePromoter = role !== "owner"
+    && await db.teamMembership.count({ where: { vendorId, vendorMemberId, ...ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE } }) > 0;
   if (!activePromoter) {
     const earned = await db.courseCommissionAllocation.count({
       where: { vendorId, recipientMembershipId: { in: memberships.map((membership) => membership.id) }, recipientRole: "promoter" },

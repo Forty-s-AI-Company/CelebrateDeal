@@ -374,3 +374,8 @@
 | --- | --- | --- | --- | --- | --- |
 | `POST /api/jobs/platform-referral-tiers` | timing-safe `JOB_SECRET`（Cloudflare Worker／GitHub Actions 每日排程）；`maxDuration` 60 秒 | 無 body、不接受任何 caller 輸入 | 替「有被推薦商家付過款」或「有生效中個別約定」、當月（UTC）還沒有紀錄的自助推薦碼擁有者，各以一個 Serializable 交易存一筆 `PlatformReferralMonthlyTier`；每輪最多 200 位；重跑沒有作用，不改已存的紀錄；一位失敗不影響其他人 | 200 `{ ok, monthKey, created, remaining }`；未授權 401；任何一位失敗 503 `platform_referral_tiers_failed`；一律 `no-store`，不含推薦人資料 | `src/app/api/jobs/platform-referral-tiers/route.test.ts`、`src/lib/platform-referral-tier.db.test.ts` |
 | `GET /api/jobs/platform-referral-tiers` | timing-safe `CRON_SECRET`（Vercel Cron 入口；目前沒有註冊 Vercel Cron）；與 `POST` 共用一個 handler | 同 `POST` | 同 `POST` | 同 `POST` | 同 `POST` |
+
+## 2026-12-29 A22 補記
+
+- `GET`／`POST /api/jobs/email-deliveries`（A22-02）：`results` 的 safe status 多 `deferred_monthly_limit`（被每月寄信上限暫停）、`expired_monthly_limit`（暫停超過 7 天而結束），不含收件人或商家識別；未新增 route 或欄位。
+- `GET`／`POST /api/jobs/billing-cycle`（A22-03）：產生月結之前先讓到期的較便宜方案生效（時間是預定的 1 日），失敗只送監控；回應不變。

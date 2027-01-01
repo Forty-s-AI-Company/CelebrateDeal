@@ -28,6 +28,7 @@ import {
 } from "@/lib/course-commission-accounting";
 import { calculateCourseAllocationPlan } from "@/lib/course-commission";
 import { excludeAffiliateCommission, isPromoterTheBuyer } from "@/lib/affiliate-commission-eligibility";
+import { ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE } from "@/lib/course-active-promoter";
 import { coursePolicySnapshotFromMetadata } from "@/lib/course-policy-snapshot";
 import {
   applyPaymentRefundAccounting,
@@ -135,16 +136,15 @@ type TeamConversionAttributionDb = Pick<
  * The promoter G a course allocation may pay: still an ACTIVE member of the
  * attribution's team in the same vendor, whose promoter account, when one is
  * bound, is not switched off (A22-04). Shared by the attribution choice and
- * the allocation guard so both read the same rule in one transaction.
+ * the allocation guard so both read the same rule in one transaction; the
+ * course earnings card reads the same rule too (ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE).
  */
 function activeCoursePromoterWhere(input: { vendorId: string; teamId: string; promoterMembershipId: string }) {
   return {
     vendorId: input.vendorId,
     id: input.promoterMembershipId,
     teamId: input.teamId,
-    status: "ACTIVE",
-    leftAt: null,
-    OR: [{ affiliateId: null }, { affiliate: { is: { isActive: true } } }],
+    ...ACTIVE_COURSE_PROMOTER_MEMBERSHIP_WHERE,
   } satisfies Prisma.TeamMembershipWhereInput;
 }
 

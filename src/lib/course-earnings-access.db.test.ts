@@ -69,6 +69,22 @@ describe("course earnings card (A22-07)", { timeout: 60_000 }, () => {
     await expect(card(t, t.student.vendorMemberId, "owner")).resolves.toMatchObject({ lifetimeCents: 30_000 });
   });
 
+  it("hides the card from a member whose promoter account is switched off, and keeps it for one who earned before (A22-04)", async () => {
+    const t = await createCourseTenant(db, {});
+    const idle = await t.addMember("合成同學");
+    for (const membership of [t.student, idle]) {
+      const affiliate = await db.affiliate.create({ data: { vendorId: t.vendor.id, name: "合成推廣者", code: `a2207-${randomUUID()}` } });
+      await db.teamMembership.update({ where: { id: membership.id }, data: { affiliateId: affiliate.id } });
+    }
+    await share(t, t.student.id, 30_000);
+    await expect(card(t, idle.vendorMemberId)).resolves.toMatchObject({ lifetimeCents: 0 });
+
+    await db.affiliate.updateMany({ where: { vendorId: t.vendor.id }, data: { isActive: false } });
+    // Still an ACTIVE team member, but the payment webhook pays this promoter nothing more.
+    await expect(card(t, idle.vendorMemberId)).resolves.toBeNull();
+    await expect(card(t, t.student.vendorMemberId)).resolves.toMatchObject({ lifetimeCents: 30_000, pendingConfirmationCents: 30_000 });
+  });
+
   it("lists only the session user's own active partner memberships with courses open", async () => {
     const t = await createCourseTenant(db, {});
     const closed = await createCourseTenant(db, {});

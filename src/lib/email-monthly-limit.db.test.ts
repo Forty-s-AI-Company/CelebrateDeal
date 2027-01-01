@@ -25,6 +25,7 @@ import {
   monthlyLimitDeferredCode,
   utcMonthWindow,
   vendorMonthlyEmailLimit,
+  vendorsAtMonthlyEmailLimit,
 } from "@/lib/email-delivery-limits";
 import { loadEmailDeliverySearchResult, requeueEmailDelivery } from "@/lib/email-delivery-operations";
 
@@ -468,6 +469,31 @@ describe("monthly e-mail limit of the vendor's plan (A22-02)", () => {
     // An active plan decides again.
     await subscribe(refunded, 5, { startedAt: new Date("2026-03-09T00:00:00.000Z") });
     await expect(vendorMonthlyEmailLimit(getDb(), refunded.id)).resolves.toBe(5);
+  });
+
+  it("never takes a scheduled or cancelled cheaper plan as the vendor's plan (A22-03)", async () => {
+    at("2026-03-10T03:00:00.000Z");
+    const nextMonth = new Date("2026-04-01T00:00:00.000Z");
+    // The current plan, with a cheaper one booked for next month.
+    const active = await createVendor(1);
+    await subscribe(active, 5, { status: "scheduled", startedAt: nextMonth });
+    // The last plan ended; a newer booking was cancelled, another is still booked.
+    const ended = await createVendor(null);
+    await subscribe(ended, 2, { status: "ended", startedAt: new Date("2026-02-01T00:00:00.000Z") });
+    await subscribe(ended, 0, { status: "schedule_cancelled", startedAt: nextMonth });
+    await subscribe(ended, 0, { status: "scheduled", startedAt: nextMonth });
+    // Nothing but a cancelled booking: never had a plan.
+    const cancelledOnly = await createVendor(null);
+    await subscribe(cancelledOnly, 1, { status: "schedule_cancelled", startedAt: nextMonth });
+
+    await expect(vendorMonthlyEmailLimit(getDb(), active.id)).resolves.toBe(1);
+    await expect(vendorMonthlyEmailLimit(getDb(), ended.id)).resolves.toBe(2);
+    await expect(vendorMonthlyEmailLimit(getDb(), cancelledOnly.id)).resolves.toBe(0);
+    await alreadySent(active, 1);
+    await alreadySent(ended, 2);
+    await alreadySent(cancelledOnly, 3);
+    await expect(vendorsAtMonthlyEmailLimit(getDb(), [active.id, ended.id, cancelledOnly.id], new Date()))
+      .resolves.toEqual(new Set([active.id, ended.id]));
   });
 
   it("counts the 7 days only while the limit really holds: the backlog is released at the first check with room (review MINOR-1)", async () => {
