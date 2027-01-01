@@ -47,7 +47,7 @@ export default async function BillingSettlementsPage() {
     <>
       <PageHeader
         title="月結"
-        description="平台金流與自帶金流共用同一套結算報表，平台交易費、金流手續費與應撥款金額分開追溯。"
+        description="平台金流與自帶金流共用同一套結算報表，金流手續費與應撥款金額分開追溯。"
       />
 
       {current ? (

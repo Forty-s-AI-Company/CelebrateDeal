@@ -152,7 +152,7 @@
 | Live viewer admission 不跨 tenant/live 且不保存 raw token | `LiveViewerSession.tokenHash @unique`；composite `[vendorId,liveId]` foreign key；expiry indexes | 每場直播 advisory lock＋Read Committed count（A14-08 起，原為 Serializable slot count；新增有效座位的寫入只准在這把鎖下，見文末 A14-08）；same-live token refresh；credits threshold fail closed；cookie 只保存 server-issued opaque token | route/domain/component unit + 24/24 loopback migration；`src/lib/live-quota-admission.db.test.ts`（A14-08 併發） |
 | Platform referral commission 不與 merchant affiliate 混用 | `PlatformReferralCommission.paymentTransactionId @unique`；獨立 commission ledger 與 owner snapshot；ledger `disputeCaseId` index | 僅讀取 server-created transaction metadata 與 immutable subscription attribution；refund／dispute ledger 不能低於零，chargeback lost 只沖銷一次 |
 | Platform referral 每月最多一筆佣金（續費） | `kind` CHECK；`invoiceId @unique`；`(vendorId, serviceMonthKey)` 的 partial unique（`status <> 'void'`，A21-10 起）；`kind = first_payment` 的 partial unique（`subscriptionId`、`vendorId`）；FK `(vendorId, invoiceId)` → `Invoice(vendorId, id)` | 續費只認 server-created `invoice_payment` 交易與同商家的 `paid` 帳單；基礎只用 `monthlyFeeCents`，比例看付款當月等級（A21-10；管理員碼沿用第一次付款 snapshot）；`plan_change` 共用同一個唯一鍵；部分退款以 `paidAmountCents` 為分母（`src/lib/platform-referral-renewal.db.test.ts`） |
-| Platform referral payout 不與 merchant/course payout 混用 | `PlatformReferralPayout.ownerUserId/monthKey @unique`；獨立 batch relation | payout 只彙整 platform referral ledger balance；batch 不保存銀行 credential、不執行 provider transfer |
+| Platform referral payout 不與 merchant/course payout 混用 | `PlatformReferralPayout.ownerUserId/monthKey @unique`；獨立 batch relation | payout 只彙整 platform referral ledger balance；`adjustmentAmountCents` 是已付月份之後補上、併到這個月付的佣金，同一推薦人未作廢出款的總和不超過寫入當時的已付月份多出淨額（A22-05，Serializable 計算，無 DB constraint）；batch 不保存銀行 credential、不執行 provider transfer |
 | 平台推薦可只停一家被推薦商家 | `PlatformReferralVendorStop.vendorId @unique`；CHECK reason 1–500 字非空白、`resumedAt`／`resumedById` 同時有值、恢復不早於停止；FK `vendorId` → `Vendor` ON DELETE CASCADE；RLS | 兩種佣金入帳都在付款的 Serializable 交易內讀停止列：停止中不建；恢復後只有 `PaymentTransaction.createdAt >= resumedAt` 的付款會建；停止／恢復 action 同為 Serializable 並讀該商家佣金數寫進 audit（`src/lib/platform-referral-vendor-stop.db.test.ts` 含兩種競爭順序） |
 | 每位推薦人每月最多一筆等級、同時最多一份個別約定 | `PlatformReferralMonthlyTier @@unique([ownerUserId, monthKey])`；`PlatformReferralNegotiatedTerms.activeOwnerUserId @unique`（結束後為 NULL）；CHECK 折扣 ≤ 1500、約定佣金 100–3500、等級佣金 ≤ 3500 | 排程、結帳與付款都用 `ensurePlatformReferralMonth`，在 Serializable 交易內先讀後建、不更新；約定的修改用條件式 `updateMany` 結束舊的再建新的（`src/lib/platform-referral-tier.db.test.ts`、`src/app/actions/platform-referral-terms-actions.db.test.ts`） |
 | 每位使用者最多一組自助平台推薦碼 | `PlatformReferralCode.selfServeOwnerUserId @unique`；CHECK `selfServeOwnerUserId IS NULL OR = ownerUserId` | 先讀後建，P2002 讀回先建立的那一組；管理員碼為 NULL 不受限；比例只來自 `platform-referral-program.ts`（`src/lib/platform-referral-self-serve.db.test.ts`） |
@@ -1649,3 +1649,91 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 部署順序：migration 先於程式。不讀、不回填、不改寫既有資料；鎖是 `User`（SHARE ROW EXCLUSIVE，加 FK）與 `PlatformReferralAttribution`、`PlatformReferralCommission`（ACCESS EXCLUSIVE 到 COMMIT，兩張都是小表，CHECK 各掃一次）。套用前不需要唯讀檢查。
 - 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式時：沒有折扣、所有新佣金回到推薦碼的 20%、不再有換方案佣金、個別約定不生效；已折扣而未付款的結帳照原本金額付款仍會成功，但重選同一方案時舊程式會視為金額不同而另開；以非 20% 比例記下的第一次付款佣金，付款通知若在回滾期間重送，舊程式會因比例不一致而拒絕那次重送（佣金與付款本身已完成，不受影響）。
 - 驗證：`src/lib/platform-referral-tier.db.test.ts`、`src/app/(app)/billing/plans/referral-discount.db.test.ts`、`src/app/actions/platform-referral-terms-actions.db.test.ts`（loopback 拋棄式 PostgreSQL 16，從空庫套用全部 migration）。
+
+## 2026-12-29 方案價格、額度、內含寄信，取消三項平台費用（A22-01）
+
+- `20261229100000_billing_plan_prices_and_emails`：forward-only，交易層級 `lock_timeout = 5s`。`BillingPlan` 新增 `includedEmails INTEGER NOT NULL DEFAULT 0`：每月內含寄信數，0 = 不限，和 `VendorUsageLimit` 的 0 相同。沒有新 model。這個 migration 本身不限制寄信；A22-02 起依此欄位限制行銷信。
+- 資料更新（依 `code`，`starter`／`growth`／`team-pro`／`beta-growth`）：月費、觀看、儲存、寄信；活動、推廣者、點數與超量單價不變。說明文字只在仍是原本 seed 文字時才換。
+- **所有**方案列（含 `staging-payuni-*` 與 Sandbox 測試方案）的 `paymentServiceFeeCents`、`transactionFeeRateBps`、`affiliateManagementFeeCents` 都是 0；測試方案的價格與額度不變。欄位保留，舊月結與舊帳單仍可重算、顯示。
+- `VendorUsageLimit` 是方案額度的複製：觀看與儲存上限各自比對，等於方案舊額度才換成新額度；不相等視為人工調整，不動。`revoked` 的列也同步，仍是 `revoked`。這一步在更新方案之前執行，因為要和舊額度比對。
+- 不動：`Invoice`、`Settlement`、`PaymentTransaction`、`VendorSubscription`。未付款的舊價格結帳保留原金額，商家再選同一方案時先確認新價格。
+- 不變量：`prisma/seed.ts` 的四個方案與這個 migration 的結果必須相同；`beta-growth` 的額度等於 `growth`（`GROWTH_PLAN_QUOTA`）。
+- 重跑結果相同：第二次沒有符合條件的列。鎖：先取 `BillingPlan` 的 ACCESS EXCLUSIVE（數列）到 COMMIT，再鎖要改的 `VendorUsageLimit` 列（每商家最多一列）。
+- 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算；改價前已開、還沒付款的帳單金額不變，但重新產生月結會改成新價，要維持舊價就直接鎖定月結。部署前後的檢查 SQL 在 `docs/launch/production-cutover-runbook.md` S6。
+- 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式不會恢復舊價格。
+- 驗證：`src/lib/billing-plan-prices-migration.db.test.ts`。
+
+## 2026-12-29 較便宜的方案下個月 1 日才換（A22-03）
+
+- 沒有新增 model、欄位或 migration。`VendorSubscription.status`（自由字串，沒有 CHECK）多兩個值：`scheduled`（預約下個月生效，`startedAt` = 該月 1 日 00:00 UTC，`endedAt` 為空）與 `schedule_cancelled`（取消，`endedAt` = 取消時間）。
+- 不變量：
+  - 讀方案的地方只認 `active`／`ended`（月結、額度、推薦、報表）或 `pending_payment`／`payment_failed`／`payment_superseded`（結帳），寄信上限另讀 `payment_refunded`（A22-02），所以兩個新值在生效前沒有作用（寄信上限由 `src/lib/email-monthly-limit.db.test.ts` 鎖住）。
+  - 每個商家最多一筆 `scheduled`：建立前先在同一個 Serializable 交易取消舊的。
+  - 生效時舊方案 `endedAt` 與新方案 `startedAt` 都等於預定的 1 日，不是執行時間（`src/lib/scheduled-plan-change.ts`）。
+  - 一筆 `scheduled` 只在當時還有有效的付費方案、而且目標方案仍 `isActive` 時才會變成 `active`。
+- 退版：沒有 migration，所以 `prisma/rollback-compatibility.json` 不用登記（它只登記 migration）。只回滾程式時，舊程式不會讓 `scheduled` 生效，商家頁面也看不到預約，已確認改成較便宜方案的商家下個月會照原方案收費，和他們確認過的不同。回滾前先唯讀查出受影響的列：
+  ```sql
+  -- 預約中的方案（新流程沒有付款）
+  SELECT s."id", s."vendorId", s."planId", s."startedAt" FROM "VendorSubscription" s WHERE s."status" = 'scheduled' ORDER BY s."startedAt";
+  -- 其中已收款的（規則上線前的結帳單）
+  SELECT s."id", s."vendorId", p."id" AS "paymentTransactionId", p."grossAmountCents", p."status"
+  FROM "VendorSubscription" s JOIN "PaymentTransaction" p ON p."vendorId" = s."vendorId" AND p."metadata"->>'platformSubscriptionId' = s."id"
+  WHERE s."status" = 'scheduled' AND p."paymentMode" = 'platform' AND p."status" IN ('paid', 'partially_refunded');
+  ```
+  有列時，回滾前二選一並記錄：(1) 每月 1 日由平台人員手動生效：結束舊方案、啟用預約、更新 `VendorUsageLimit` 額度，時間一律用預定的 1 日 00:00 UTC；或 (2) 改成 `schedule_cancelled` 並逐一通知商家「這次更換沒有生效」。已收款的列不論選哪一種，未生效的那筆款項由財務退款。
+- 驗證：`src/lib/scheduled-plan-change.db.test.ts`（loopback 拋棄式 PostgreSQL，`public` 與 `wp18_ci` schema 各跑一次）。
+
+## 2026-12-29 課程分潤：學生的份從商家月結扣下，由平台付（A22-06）
+
+- `20261229110000_course_promoter_settlement`：forward-only，交易層級 `lock_timeout = 5s`。沒有新 model，沒有改寫或刪除任何列。
+- `Settlement` 新增 `coursePromoterShareCents BIGINT NOT NULL DEFAULT 0`（這個月從商家撥款扣下、由平台付給學生的分潤；負數代表還給商家）與可為空的 `coursePromoterPayer`（`platform`／`merchant`：這個月成立的學生分潤由誰付，鎖定時固定）。既有列是 0 與 NULL。
+- `CourseCommissionLedgerEntry` 新增可為空的 `settlementMonthKey`（CHECK：NULL 或 `YYYY-MM`）與索引 `CourseCommissionLedger_v_settlement_month_idx`。NULL＝付款的結算月份；退款、拒付敗訴、作廢寫入第一個未鎖定的月份。金額 CHECK 放寬：`dispute_lost` 可以是 0（已被退款或作廢沖光）。
+- `CoursePayout` 新增可為空的 `recipientRole`、`payer`、`voidSettlementMonthKey`。唯一鍵由 `(vendorId, recipientMembershipId, monthKey)` 換成 `CoursePayout_recipient_month_role_payer_key`（再加 `recipientRole`、`payer`），因為同一位成員同一個月可以既是講師又是推廣學生。Prisma 可表達，不需要 drift allowlist。
+- CHECK（NOT VALID，只檢查新寫入；既有列都符合）：
+  - `CoursePayout_role_payer_check`：兩欄同時為 NULL（A22-06 之前的列），或 `content_owner`＋`settlement`，或 `promoter`＋`platform`／`merchant`。
+  - `CoursePayout_outcome_payer_check`：只有平台付的列（與舊列）可以離開 `pending`；講師列與商家自付列永遠不能記成已付或作廢。
+  - `CoursePayout_voidSettlementMonthKey_check`：只有 `void` 列可以有值，格式 `YYYY-MM`。
+  - `Settlement_coursePromoterPayer_check`。
+- 不變量：
+  - 每筆分潤帳目只屬於一個結算月份，而且從不加入已鎖定的月份（`appendCourseCommissionLedgerEntry` 在呼叫端的 Serializable 交易內讀鎖定狀態）。月份與付款方只有 `src/lib/course-share-month.ts` 一個定義。
+  - 平台代收月份：商家撥款（不含結轉與調整）＋`coursePromoterShareCents`＋金流手續費＋平台交易費＝營收 − 退款。
+  - 同一個月 `payer = platform` 的 `CoursePayout.commissionAmountCents` 合計＝`Settlement.coursePromoterShareCents`。
+  - `CoursePayout` 只在鎖定時建立一次，金額之後不變；`finalAmountCents = commissionAmountCents + adjustmentAmountCents`，可以是負數。
+  - 平台不留錢：各月扣下的合計＝已匯給學生＋還欠學生的（含未鎖定月份）。
+  - 舊列（`recipientRole`、`payer` 為 NULL）只供顯示，平台不會付。
+- `20261229110100_course_promoter_settlement_validate`（審查 NIT-2）：獨立交易，只有六句 `VALIDATE CONSTRAINT`（SHARE UPDATE EXCLUSIVE，不擋讀寫）。既有列都符合，不需要部署前檢查。
+- 部署順序：migration 先於程式。正式站沒有課程月結資料。
+
+### A22-06 退版（審查 MINOR-1）
+
+`prisma/rollback-compatibility.json` 登記 `incompatible`：**有課程銷售時不相容**，沒有課程銷售時舊程式不受影響。
+
+舊程式在退版期間的行為：課程退款、拒付敗訴、作廢寫進帳目時沒有 `settlementMonthKey`，並改寫銷售月份（通常已鎖定）的待付 `CoursePayout`；它鎖定月結時不扣學生分潤。結果是學生那份退款不會還給商家（平台留下錢），而且新程式記錄匯款會一直回 `conflict`。退款通知與 PayUni 退款在退版期間停不下來，所以「不要鎖定、不要記錄出款」不足以避免。
+
+退版前：`SELECT count(*) FROM "CourseCommissionAllocation";` 不是 0 就不要退到 A22-06 之前；真的要退，退版期間先停用課程商品的退款，並在重新部署後做下面的檢查與修正。
+
+重新部署新程式後、產生／鎖定任何月結或記錄課程出款之前，執行三個唯讀查詢（與 `src/lib/course-rollback-check.ts` 相同，`course-rollback-check.db.test.ts` 鎖住兩者一致），三個都要是 0 列：
+
+1. 沒有月份的沖回帳目：
+   `SELECT e."vendorId", e."id", e."entryType", e."amountCents", e."createdAt" FROM "CourseCommissionLedgerEntry" e WHERE e."settlementMonthKey" IS NULL AND e."entryType" IN ('refund', 'reversal', 'dispute_lost') AND e."amountCents" <> 0 ORDER BY e."vendorId", e."createdAt", e."id";`
+2. 舊程式鎖定、沒有付款方、但有課程銷售的月份（A22-06 部署前鎖定的月份也會列出，用 `lockedAt` 和部署時間區分）：
+   `SELECT s."vendorId", s."monthKey", s."lockedAt" FROM "Settlement" s WHERE s."lockedAt" IS NOT NULL AND s."coursePromoterPayer" IS NULL AND EXISTS (SELECT 1 FROM "CourseCommissionAllocation" a JOIN "PaymentTransaction" p ON p."vendorId" = a."vendorId" AND p."id" = a."paymentTransactionId" WHERE a."vendorId" = s."vendorId" AND COALESCE(p."settlementMonthKey", to_char(p."occurredAt", 'YYYY-MM')) = s."monthKey") ORDER BY s."vendorId", s."monthKey";`
+3. 鎖定後金額被改過的出款列：
+   `SELECT c."vendorId", c."id", c."monthKey", c."recipientMembershipId", c."recipientRole", c."payer", c."finalAmountCents", c."createdAt", c."updatedAt" FROM "CoursePayout" c WHERE c."payer" IS NOT NULL AND c."status" = 'pending' AND c."updatedAt" > c."createdAt" ORDER BY c."vendorId", c."monthKey", c."id";`
+
+有列時的修正（課程目前沒有開放，沒有修資料的腳本；由工程人員在交易內手動處理，並寫 audit）：
+
+- 第 1 項：`refund` 帳目補成同一筆退款的 `RefundRecord.monthKey`；那個月份已鎖定時，改成第一個未鎖定的月份。`reversal`、`dispute_lost` 補第一個未鎖定的月份。
+- 第 3 項：把金額改回鎖定當下的值，也就是 `readCourseSharesOfMonth` 對該月份、該收款人、該付款方的結果（第 1 項修正後，沖回帳目不再屬於這個月份）。`adjustmentAmountCents` 依作廢的 `voidSettlementMonthKey` 重算。
+- 第 2 項：這些月份把學生分潤全額撥給了商家，`CoursePayout` 是沒有付款方的舊列（平台不會付）。對每位學生，用 `readCourseSharesOfMonth` 算出該月學生分潤，在第一個未鎖定的月份以人工調整（`SettlementAdjustmentRequest`，大額需覆核）從商家撥款扣回，再由平台財務另行匯給學生；或請商家自行支付並在 audit 註記。
+- 修正後三個查詢都回 0 列，`readPromoterBalances` 的每位學生都能記錄匯款，才恢復月結。
+
+- 驗證：`src/lib/course-settlement.db.test.ts`、`src/lib/course-earnings.db.test.ts`、`src/lib/course-rollback-check.db.test.ts`。
+
+## 2026-12-29 延遲步驟被每月寄信上限延後的時間（A22-02）
+
+- `20261229140000_delayed_step_run_monthly_limit_held_at`：forward-only，交易層級 `lock_timeout = 5s`。`DelayedStepRun` 新增可為 null、沒有預設值的 `monthlyLimitHeldAt TIMESTAMP(3)`，PostgreSQL 只改 catalog，不重寫資料表、不掃描；不改任何資料列。沒有新 model、索引或 constraint。
+- 語意：商家用完本月寄信上限時，只寄信的步驟被延到上限下次檢查，第一次延後時寫入這個時間（`COALESCE`，之後再延後不覆蓋）。這一步執行、被跳過或 run 換到下一步時清空；商家修改步驟而重算 `nextRunAt` 時不動它。有值時，這一步從這個時間起算超過 7 天才跳過；`NULL` 時照 24 小時規則。
+- 不變量：只在 `status = active` 的 run 上有值才有意義；完成或取消的 run 留下的值不再被讀。
+- 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式時，舊程式不讀這欄，被上限延後超過 24 小時的步驟會照 24 小時規則跳過。
+- 驗證：`src/lib/delayed-step-runs.db.test.ts`、`src/lib/automation-delayed-steps.db.test.ts`、`src/lib/email-monthly-limit.db.test.ts`（loopback 拋棄式 PostgreSQL，`public` 與 `wp18_ci`）；`scripts/prisma-drift-check.mjs`、`scripts/migration-order-check.mjs`。

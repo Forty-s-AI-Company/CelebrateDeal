@@ -94,8 +94,9 @@ export async function freezeMerchantAffiliateCheckout(tx: Prisma.TransactionClie
   return tx.merchantAffiliateCheckoutSnapshot.create({ data: { vendorId: input.vendorId, paymentTransactionId: input.transactionId, orderId: order.id, policyId: state?.activePolicy?.id ?? null, fixedRateBps: state?.activePolicy ? null : affiliate.commissionRateBps, promoterAffiliateId: affiliate.id, currency: order.currency, grossAmountCents: order.totalAmountCents, lines: lines as unknown as Prisma.InputJsonValue, recipientTerms: recipients as Prisma.InputJsonValue, recipients: { create: recipients } } });
 }
 
-/** The surrounding payment webhook owns the serializable transaction. Frozen
- * terms and recipients remain payable even if later configuration changes. */
+/** The surrounding payment webhook owns the serializable transaction and first
+ * asks `excludeAffiliateCommission` whether this payment earns any (A22-04).
+ * The rate and terms stay the ones frozen at checkout. */
 export async function accrueMerchantAffiliatePlan(tx: Prisma.TransactionClient, input: {
   vendorId: string; transactionId: string; providerName: string; occurredAt: Date;
 }) {

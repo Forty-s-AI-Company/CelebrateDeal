@@ -7,6 +7,7 @@ import { allowsLegacyAffiliateAttribution } from "@/lib/live-quota-policy";
 import {
   ATTRIBUTION_TTL_SECONDS,
   attributionCookieFromRequest,
+  registrationEntryFromRequest,
   isDownlineAttribution,
   resolveReferral,
   resolveTeamFunnelAttribution,
@@ -14,14 +15,16 @@ import {
   type TeamFunnelAttribution,
 } from "@/lib/team-funnel-attribution";
 import { resolveTeamFunnelLiveShareOfPromoter } from "@/lib/team-funnel-live-sharing";
+import { SERVER_CLOCK_SKEW_MS } from "@/lib/server-clock-skew";
 
 /**
  * Which downline a live-room viewer counts for (A21-09), so that the product
  * button and the commission always name the same person. It follows the order
- * a checkout credits the sale (docs/domain-workflows.md「名單優先於點擊」):
+ * a checkout credits the sale (docs/domain-workflows.md「最後從誰的頁面報名就算誰的業績」):
  *
  * 1. the signed registration cookie: the downline stored with that VERIFIED
- *    registration. The payment webhook credits it before any click;
+ *    registration, or of a newer registration in this browser
+ *    (newerRegistrationEntry). The payment webhook credits it before any click;
  * 2. the clue in the page URL (promo page or share code), which the page also
  *    records as the viewer's newest click;
  * 3. the click in the signed attribution cookie: what is left of an earlier
@@ -47,6 +50,7 @@ export type LivePartnerClue = {
 
 type Scope = { vendorId: string; liveId: string; cookieHeader: string | null; now?: Date };
 type CreditScope = Scope & { quotaPolicy: unknown };
+type EntryClick = { kind: "keep"; clickId: string | null; affiliateId: string | null } | { kind: "record"; attribution: TeamFunnelAttribution; affiliateId: string | null };
 
 const RECORD_SELECT = {
   vendorId: true,
@@ -106,19 +110,45 @@ export async function roomRegistrationCredit(room: URL, input: CreditScope) {
  * live link of that page carries the downline's. The downline's affiliate
  * bound now therefore takes the click, so both ways in earn the same.
  */
-export async function registrationClick(input: CreditScope): Promise<
-  { kind: "keep" } | { kind: "clear" } | { kind: "record"; attribution: TeamFunnelAttribution; affiliateId: string | null }
-> {
+export async function registrationClick(input: CreditScope): Promise<EntryClick | { kind: "clear" }> {
   const record = await returningLead(input);
   const credit = record ? await creditFromRecord(record, input) : null;
   const click = await currentClick(input);
   const isNewer = click && !(record && click.createdAt <= record.attributedAt);
-  if (isNewer && await stillCounts(click, credit, input)) return { kind: "keep" };
+  if (isNewer && await stillCounts(click, credit, input)) return { kind: "keep", clickId: click.id, affiliateId: click.affiliateId };
   if (!credit) return { kind: "clear" };
-  const affiliate = credit.referralCode || allowsLegacyAffiliateAttribution(input.quotaPolicy) ? await boundAffiliate(credit) : null;
+  return clickFor(credit, click, input.quotaPolicy);
+}
+
+/** The click that stands for this credit and its downline's affiliate, unless the browser's current one already does. */
+async function clickFor(credit: TeamFunnelAttribution, click: CurrentClick | null, quotaPolicy: unknown): Promise<EntryClick> {
+  const affiliate = credit.referralCode || allowsLegacyAffiliateAttribution(quotaPolicy) ? await boundAffiliate(credit) : null;
   const attribution: TeamFunnelAttribution = affiliate ? { ...credit, referralCode: affiliate.code, source: "REFERRAL" } : credit;
   const affiliateId = affiliate?.id ?? null;
-  return names(click, attribution, affiliateId) ? { kind: "keep" } : { kind: "record", attribution, affiliateId };
+  return names(click, attribution, affiliateId) ? { kind: "keep", clickId: click?.id ?? null, affiliateId } : { kind: "record", attribution, affiliateId };
+}
+
+/**
+ * A22-04: registering is an entry of its own. The click cookie of this browser
+ * must name whoever the registration counts for, not the link opened before it.
+ */
+export async function registeredEntryClick(credit: TeamFunnelAttribution, input: CreditScope): Promise<EntryClick> {
+  return clickFor(credit, await currentClick(input), input.quotaPolicy);
+}
+
+/**
+ * A22-04: the affiliate a checkout freezes for the downline of the buyer's
+ * registration: the account bound to that member now, both active, where the
+ * Live allows affiliate codes. Null means nobody earns the commission.
+ */
+export async function registrationAffiliate(lead: { vendorId: string; teamId: string; promoterMembershipId: string }, quotaPolicy: unknown) {
+  if (!allowsLegacyAffiliateAttribution(quotaPolicy)) return null;
+  const { vendorId, teamId, promoterMembershipId } = lead;
+  const membership = await getDb().teamMembership.findFirst({
+    where: { id: promoterMembershipId, vendorId, teamId, status: "ACTIVE", leftAt: null, affiliate: { is: { vendorId, isActive: true } } },
+    select: { affiliate: { select: { id: true, code: true } } },
+  });
+  return membership?.affiliate ?? null;
 }
 
 /** The click still earns its affiliate the commission, or still credits a member other than the registration's. */
@@ -193,7 +223,41 @@ async function registrationLead({ vendorId, cookieHeader, now = new Date() }: Sc
     select: { liveId: true, teamAttribution: { select: LEAD_SELECT } },
   });
   if (!submission) return null;
-  return { liveId: submission.liveId, record: submission.teamAttribution?.vendorId === vendorId ? submission.teamAttribution : null };
+  const record = submission.teamAttribution?.vendorId === vendorId ? submission.teamAttribution : null;
+  const newer = record ? await newerRegistrationEntry({ vendorId, cookieHeader, now }, record) : null;
+  return newer ? { liveId: newer.liveId, record: newer.record } : { liveId: submission.liveId, record };
+}
+
+/**
+ * A22-04: whoever a viewer registered with last gets the sale. The lead of a
+ * verified registration is written once, so a later registration through
+ * somebody else (the same e-mail again, or another Live not verified yet) is
+ * told by the click it left in this browser. Null while the lead is still the
+ * newest, or names the same downline.
+ *
+ * Its 30 days count from the registration (the cookie's signed `issuedAt`),
+ * not from the click it kept, which may be older. A funnel checkout passes its
+ * sales project: a registration for another project's Live does not count there.
+ */
+export async function newerRegistrationEntry(
+  { vendorId, cookieHeader, now = new Date() }: Omit<Scope, "liveId">,
+  lead: { teamId: string; promoterMembershipId: string; attributedAt: Date },
+  { projectId }: { projectId?: string | null } = {},
+) {
+  const request = new Request("https://viewer.invalid/", { headers: { cookie: cookieHeader ?? "" } });
+  const entry = registrationEntryFromRequest(request, now.getTime());
+  if (!entry || entry.visitorId !== visitorIdFromRequest(request) || entry.issuedAt <= lead.attributedAt.getTime()) return null;
+  const click = await getDb().affiliateClick.findFirst({
+    where: {
+      id: entry.clickId, vendorId, visitorId: entry.visitorId,
+      createdAt: { lte: new Date(entry.issuedAt + SERVER_CLOCK_SKEW_MS) },
+      ...(projectId !== undefined ? { live: { is: { projectId } } } : {}),
+    },
+    select: { id: true, liveId: true, affiliateId: true, live: { select: { quotaPolicy: true } }, teamAttribution: { select: RECORD_SELECT } },
+  });
+  const record = click?.teamAttribution;
+  if (!record || record.vendorId !== vendorId || (record.teamId === lead.teamId && record.promoterMembershipId === lead.promoterMembershipId)) return null;
+  return { clickId: click.id, liveId: click.liveId, affiliateId: click.affiliateId, quotaPolicy: click.live?.quotaPolicy, record: { ...record, attributedAt: new Date(entry.issuedAt) } };
 }
 
 async function watchLinkLead({ vendorId, liveId, cookieHeader, now = new Date() }: Scope) {
@@ -221,7 +285,7 @@ async function currentClick({ vendorId, liveId, cookieHeader, now = new Date() }
   if (!cookie || cookie.visitorId !== visitorIdFromRequest(request)) return null;
   return getDb().affiliateClick.findFirst({
     where: { id: cookie.clickId, vendorId, liveId, visitorId: cookie.visitorId, createdAt: { gte: new Date(now.getTime() - ATTRIBUTION_TTL_SECONDS * 1_000) } },
-    select: { createdAt: true, affiliateId: true, affiliate: { select: { isActive: true } }, teamAttribution: { select: RECORD_SELECT } },
+    select: { id: true, createdAt: true, affiliateId: true, affiliate: { select: { isActive: true } }, teamAttribution: { select: RECORD_SELECT } },
   });
 }
 

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { Prisma, type CourseCommissionLedgerEntryType } from "@prisma/client";
 import { z } from "zod";
+import { utcMonthKey } from "@/lib/settlement-month-scope";
+import { firstOpenSettlementMonthKey } from "@/lib/settlement-period";
 
 export const CourseCommissionLedgerEntryTypes = [
   "opening_balance", "accrual", "refund", "reversal",
@@ -36,7 +38,8 @@ export function assertCourseCommissionLedgerAmount(entryType: CourseCommissionLe
   const amount = z.number().int().parse(amountCents);
   const valid = entryType === "opening_balance"
     || (entryType === "accrual" && amount > 0)
-    || (["refund", "reversal", "dispute_lost"] as const).includes(entryType as "refund") && amount < 0
+    || (["refund", "reversal"] as const).includes(entryType as "refund") && amount < 0
+    || (entryType === "dispute_lost" && amount <= 0)
     || (["dispute_opened", "dispute_released"] as const).includes(entryType as "dispute_opened") && amount === 0;
   if (!valid) throw new Error("課程分潤 ledger entry 金額方向不符合 entry type。 ");
 }
@@ -50,9 +53,33 @@ export type CourseCommissionLedgerAppendInput = {
   disputeCaseId?: string | null;
   amountCents: number;
   occurredAt: Date;
+  /** The month of the RefundRecord for a refund; found here for every other entry (settlementMonthOfEntry). */
+  settlementMonthKey?: string | null;
 };
 
 type LedgerClient = Pick<Prisma.TransactionClient, "courseCommissionLedgerEntry">;
+type LedgerAppendClient = LedgerClient & Pick<Prisma.TransactionClient, "courseCommissionAllocation" | "settlement">;
+
+/**
+ * A22-06: the settlement month of a new entry; null means the month of its
+ * payment. Money never joins a month that is already locked, as with refunds
+ * (F-039) and late payments (A20-11). A reversal belongs to the server month it
+ * is booked in, so the merchant settlement that deducts the refund also gives
+ * back the student's part. Reads the locks inside the caller's Serializable
+ * transaction, so of this and an overlapping lock one is aborted.
+ */
+async function settlementMonthOfEntry(db: LedgerAppendClient, input: CourseCommissionLedgerAppendInput, entryType: CourseCommissionLedgerEntryTypeValue) {
+  if (input.amountCents === 0) return null;
+  if (input.settlementMonthKey) return input.settlementMonthKey;
+  if (entryType !== "accrual" && entryType !== "opening_balance") return firstOpenSettlementMonthKey(db, input.vendorId, utcMonthKey(new Date()));
+  const { paymentTransaction } = await db.courseCommissionAllocation.findUniqueOrThrow({
+    where: { vendorId_id: { vendorId: input.vendorId, id: input.courseCommissionAllocationId } },
+    select: { paymentTransaction: { select: { occurredAt: true, settlementMonthKey: true } } },
+  });
+  const paymentMonthKey = paymentTransaction.settlementMonthKey ?? utcMonthKey(paymentTransaction.occurredAt);
+  const openMonthKey = await firstOpenSettlementMonthKey(db, input.vendorId, paymentMonthKey);
+  return openMonthKey === paymentMonthKey ? null : openMonthKey;
+}
 
 function immutableIdentity(
   entry: { entryType: CourseCommissionLedgerEntryTypeValue; providerName: string; eventIdentity: string; disputeCaseId: string | null; amountCents: number },
@@ -77,7 +104,7 @@ export async function courseCommissionLedgerBalance(
   return aggregate._sum.amountCents ?? 0;
 }
 
-export async function appendCourseCommissionLedgerEntry(db: LedgerClient, input: CourseCommissionLedgerAppendInput) {
+export async function appendCourseCommissionLedgerEntry(db: LedgerAppendClient, input: CourseCommissionLedgerAppendInput) {
   const entryType = CourseCommissionLedgerEntryTypeSchema.parse(input.entryType);
   const providerName = requiredText(input.providerName, "providerName");
   const eventIdentity = requiredText(input.eventIdentity, "eventIdentity");
@@ -114,12 +141,13 @@ export async function appendCourseCommissionLedgerEntry(db: LedgerClient, input:
       disputeCaseId,
       amountCents: input.amountCents,
       occurredAt: input.occurredAt,
+      settlementMonthKey: await settlementMonthOfEntry(db, input, entryType),
     },
   });
 }
 
 export async function appendCourseDisputeLedgerEntry(
-  db: LedgerClient,
+  db: LedgerAppendClient,
   input: Omit<CourseCommissionLedgerAppendInput, "amountCents"> & { entryType: "dispute_opened" | "dispute_released" | "dispute_lost" },
 ) {
   const disputeCaseId = requiredText(input.disputeCaseId ?? "", "disputeCaseId");
@@ -137,8 +165,8 @@ export async function appendCourseDisputeLedgerEntry(
     return appendCourseCommissionLedgerEntry(db, { ...input, disputeCaseId, amountCents: terminal.amountCents });
   }
   const amountCents = input.entryType === "dispute_lost"
-    ? -await courseCommissionLedgerBalance(db, input.vendorId, input.courseCommissionAllocationId)
+    ? 0 - await courseCommissionLedgerBalance(db, input.vendorId, input.courseCommissionAllocationId)
     : 0;
-  if (input.entryType === "dispute_lost" && amountCents === 0) throw new Error("課程 dispute lost 沒有可沖銷的分潤餘額。 ");
+  // 0 when a refund or a void already took everything back: the loss is still recorded, as for affiliate commissions.
   return appendCourseCommissionLedgerEntry(db, { ...input, disputeCaseId, amountCents });
 }

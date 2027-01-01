@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // C4-1 (money audit 2026-12-16, commission section) against PostgreSQL: a
-// course order bought through a promoter whose commission works out to 0
-// cents. The legacy flat-rate path used to write a 0-cent accrual, which the
+// order without frozen terms, bought through a promoter whose commission works
+// out to 0 cents, and a course split that rounds to 0. The legacy flat-rate path used to write a 0-cent accrual, which the
 // ledger refuses, so the whole paid callback rolled back on every retry
 // (money taken, order stuck pending). Payment, order, commission, course
 // allocation and refund rows are real; all data is synthetic.
@@ -37,7 +37,8 @@ afterEach(async () => {
 
 type CourseSplit = { promoterShareBps: number };
 
-/** A course-domain product with an active delivery, sold at `priceCents`, and a promoter at `commissionRateBps`. */
+/** A product with an active delivery, sold at `priceCents`, and a promoter at `commissionRateBps`: a course with `split`,
+ * else a digital product, as a course order pays no promoter commission (A22-04). */
 async function courseTenant(input: { priceCents: number; commissionRateBps: number; split?: CourseSplit }) {
   const key = randomUUID();
   const vendor = await db.vendor.create({
@@ -46,15 +47,16 @@ async function courseTenant(input: { priceCents: number; commissionRateBps: numb
   vendorIds.push(vendor.id);
 
   const team = input.split ? await courseTeam(vendor.id, key) : null;
+  const [commerceDomain, fulfillmentType] = input.split ? ["course", "course"] as const : ["merchant", "digital"] as const;
   const product = await db.product.create({
     data: {
       vendorId: vendor.id, name: "合成課程", slug: `zero-commission-course-${key}`, priceCents: input.priceCents, currency: "TWD",
-      inventory: 10, isActive: true, commerceDomain: "course", fulfillmentType: "course", fulfillmentTypeConfirmed: true,
+      inventory: 10, isActive: true, commerceDomain, fulfillmentType, fulfillmentTypeConfirmed: true,
       ...(team && input.split ? { courseContentOwnerMembershipId: team.contentOwner.id, coursePromoterShareBps: input.split.promoterShareBps } : {}),
     },
   });
   const delivery = validateProductDeliveryDraft({
-    fulfillmentType: "course", isActive: true, title: "合成課程入口",
+    fulfillmentType, isActive: true, title: "合成課程入口",
     destinationUrl: "https://delivery.example.com/course/zero-commission", instructions: "付款後從學員中心進入。", hostConfirmed: true,
   })!;
   const allowlist = await db.vendorDeliveryUrlAllowlist.create({
@@ -64,7 +66,7 @@ async function courseTenant(input: { priceCents: number; commissionRateBps: numb
   await db.productDeliveryConfig.create({
     data: {
       id: configId, vendorId: vendor.id, productId: product.id, allowlistId: allowlist.id, revision: 1, status: "active",
-      fulfillmentType: "course", deliveryKind: delivery.deliveryKind, title: delivery.title,
+      fulfillmentType, deliveryKind: delivery.deliveryKind, title: delivery.title,
       ...protectProductDeliveryConfig(delivery, { vendorId: vendor.id, productId: product.id, configId, revision: 1 }),
       activatedAt: new Date(),
     },
@@ -161,7 +163,7 @@ async function state(t: CourseTenant, c: Checkout) {
   return { transaction, order, commissions, ledger, click };
 }
 
-describe("C4-1 legacy commission that works out to 0 cents (course product)", () => {
+describe("C4-1 legacy commission that works out to 0 cents", () => {
   it("completes the payment of a 0% promoter without a commission row or ledger entry, and on a resend", async () => {
     const t = await courseTenant({ priceCents: 120_000, commissionRateBps: 0 });
     const c = await checkout(t);

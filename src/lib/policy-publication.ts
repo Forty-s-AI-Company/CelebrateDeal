@@ -1,8 +1,8 @@
 // 政策生效日與狀態判斷。獨立成小模組，讓結帳等 client 元件不必打包三份政策全文。
 export const policyCenterPublication = {
-  version: "2026.12.24",
-  effectiveDate: "2026-12-24",
-  effectiveDateLabel: "2026 年 12 月 24 日",
+  version: "2026.12.29",
+  effectiveDate: "2026-12-29",
+  effectiveDateLabel: "2026 年 12 月 29 日",
 } as const;
 
 export type PolicyPublicationStatus = "scheduled" | "published";

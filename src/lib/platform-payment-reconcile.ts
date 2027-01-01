@@ -10,6 +10,8 @@ import {
 import { referralPriceSnapshot } from "@/lib/platform-referral";
 import { moveRefundedInvoice } from "@/lib/platform-billing-refund";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
+import { nextPlanMonthStart, paidPlanStartsNextMonth } from "@/lib/plan-downgrade";
+import { applyDuePlanChange, auditPlanSchedule, cancelScheduledPlan, SCHEDULED_PLAN_STATUS, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
 
 /**
  * What a verified provider event does to the plan or invoice a merchant pays
@@ -47,7 +49,8 @@ function holdsCollection(transaction: Pick<PaymentTransaction, "status">) {
   return transaction.status === "paid" || transaction.status === "partially_refunded";
 }
 
-type SubscriptionOutcome = { subscription: VendorSubscription | null; workItem: PlatformPaymentWorkItemRecording | null };
+/** `planSchedule`: what this event did to a cheaper plan scheduled for next month, alerted after the commit (A22-03). */
+type SubscriptionOutcome = { subscription: VendorSubscription | null; workItem: PlatformPaymentWorkItemRecording | null; planSchedule?: PlanScheduleAlert };
 
 const newestFirst = { createdAt: "desc" } as const;
 
@@ -86,6 +89,42 @@ async function endReplacedPlans(db: Prisma.TransactionClient, input: PlatformPay
     await db.vendorSubscription.updateMany({ where: { ...replaced, id }, data: { status: "ended", endedAt: startedAt } });
   }
   await db.vendorSubscription.updateMany({ where: replaced, data: { status: "ended", endedAt: input.occurredAt } });
+}
+
+/**
+ * A22-03: a paid plan starts with its payment and replaces what was scheduled.
+ *
+ * The exception is a checkout of a cheaper plan that was started before that
+ * rule: the merchant already used, and owes, this month on the current plan,
+ * so the plan starts on the first of the next month and the payment is that
+ * month's fee (its `startedAt` is what plan-fee-month.ts reads). Whether it is
+ * cheaper is decided with what the checkout charged (paidPlanStartsNextMonth).
+ */
+async function startPaidPlan(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription): Promise<SubscriptionOutcome> {
+  const { vendorId, occurredAt } = input;
+  // As of the payment: a change that began after it is replaced by it.
+  const due = await applyDuePlanChange(db, { vendorId, asOf: occurredAt });
+  const workItems = [...due.workItems, ...await cancelScheduledPlan(db, { state: due.state, reason: "plan_paid", at: occurredAt })];
+  const current = due.state.active[0];
+  const plan = await db.billingPlan.findUnique({ where: { id: subscription.planId } });
+  if (!plan || !paidPlanStartsNextMonth(plan, input.transaction, current)) {
+    return { subscription: await activatePlatformSubscription(db, input, subscription), workItem: null, planSchedule: { outcome: due.outcome, workItems } };
+  }
+
+  const startsAt = nextPlanMonthStart(occurredAt);
+  await db.vendorSubscription.update({ where: { id: subscription.id }, data: { status: SCHEDULED_PLAN_STATUS, startedAt: startsAt, endedAt: null } });
+  await auditPlanSchedule(db, {
+    vendorId, targetId: subscription.id, action: "schedule_plan_change", actor: { label: `webhook:${input.provider}` },
+    before: { currentPlan: { subscriptionId: current!.id, planId: current!.planId } },
+    after: { planId: plan.id, planCode: plan.code, paymentTransactionId: input.transaction.id, startsAt },
+  });
+  // The notification may arrive after that month began.
+  const started = await applyDuePlanChange(db, { vendorId, asOf: new Date() });
+  return {
+    subscription: await db.vendorSubscription.findUniqueOrThrow({ where: { id: subscription.id } }),
+    workItem: null,
+    planSchedule: { outcome: started.outcome === "none" ? due.outcome : started.outcome, workItems: [...workItems, ...started.workItems] },
+  };
 }
 
 async function activatePlatformSubscription(db: Prisma.TransactionClient, input: PlatformPaymentEventInput, subscription: VendorSubscription) {
@@ -172,7 +211,13 @@ async function applyPaidPlan(db: Prisma.TransactionClient, input: PlatformPaymen
       data: { status: "payment_superseded", endedAt: input.occurredAt },
     }));
   }
-  return { subscription: await activatePlatformSubscription(db, input, subscription), workItem: null };
+  return startPaidPlan(db, input, subscription);
+}
+
+function mergePlanScheduleAlerts(alerts: readonly PlanScheduleAlert[]): PlanScheduleAlert | undefined {
+  if (alerts.length === 0) return undefined;
+  const unavailable = alerts.some((alert) => alert.outcome === "plan_unavailable");
+  return { outcome: unavailable ? "plan_unavailable" : alerts[0]!.outcome, workItems: alerts.flatMap((alert) => alert.workItems) };
 }
 
 /**
@@ -214,7 +259,9 @@ export async function reconcilePlatformSubscription(db: Prisma.TransactionClient
   if (input.eventType === "refunded") {
     const persisted = await db.paymentTransaction.findFirst({ where: { id: input.transaction.id, vendorId: input.vendorId } });
     if (!persisted) throw new Error("平台方案退款付款紀錄不存在。");
-    return { subscription: await applyPlatformSubscriptionRefundProjection(db, persisted, input.occurredAt), workItem: null };
+    const alerts: PlanScheduleAlert[] = [];
+    const refunded = await applyPlatformSubscriptionRefundProjection(db, persisted, input.occurredAt, alerts);
+    return { subscription: refunded, workItem: null, planSchedule: mergePlanScheduleAlerts(alerts) };
   }
 
   return { subscription, workItem: null };

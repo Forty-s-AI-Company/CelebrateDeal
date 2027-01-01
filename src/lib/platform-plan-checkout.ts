@@ -36,6 +36,8 @@ import {
   type PayUniStagingRetryPermit,
 } from "@/lib/payuni-staging-plan-test";
 import { requireFeature } from "@/lib/feature-gates";
+import { CURRENT_PLAN_PRICE_METADATA_KEY, isPlanDowngrade } from "@/lib/plan-downgrade";
+import { alertDuePlanResult, applyDuePlanChange, cancelScheduledPlan, type DuePlanResult } from "@/lib/scheduled-plan-change";
 import {
   platformCheckoutReusable,
   platformPaymentRetryAdapter,
@@ -305,6 +307,11 @@ function nextMonthlyReset(now: Date) {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
 }
 
+/** How the vendor's current plan is collected carries over to the next one. */
+function collectionTerms(previous: { paymentMode: string; billingCycleDay: number } | undefined) {
+  return { paymentMode: previous?.paymentMode ?? DEFAULT_BILLING_PAYMENT_MODE, billingCycleDay: previous?.billingCycleDay ?? 5 };
+}
+
 function checkoutSessionMetadata(session: CheckoutSessionResult) {
   return {
     provider: session.provider,
@@ -443,6 +450,8 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
   for (let attempt = 1; attempt <= PLAN_CHANGE_MAX_ATTEMPTS; attempt += 1) {
     try {
       const selectedAt = new Date();
+      // Set by the attempt that commits; its alerts wait for the commit.
+      let planSchedule = null as DuePlanResult | null;
       // F-050: an order-number collision re-runs the transaction once.
       const result = await withPaymentOrderNumberRetry((order) => getDb().$transaction(async (tx) => {
         // Prices, quotas and the vendor owner are always read server-side.
@@ -466,10 +475,11 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           } else if (await hasConflictingPendingLivePayUniPayment(tx, vendor.id, plan.id)) return { outcome: "conflict" as const };
         }
 
-        const activeSubscriptions = await tx.vendorSubscription.findMany({
-          where: { vendorId: vendor.id, status: "active" },
-          orderBy: { startedAt: "desc" },
-        });
+        // A22-03: a cheaper plan whose month has begun is the current plan now.
+        const due = await applyDuePlanChange(tx, { vendorId: vendor.id, asOf: selectedAt });
+        planSchedule = due;
+        const activeSubscriptions = due.state.active;
+        const scheduleActor = { id: member.id, label: member.role, ...auditMeta };
 
         const currentSubscription = activeSubscriptions[0];
         if (activeSubscriptions.length === 1 && currentSubscription?.planId === plan.id) {
@@ -487,12 +497,20 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
             },
             data: { status: PLATFORM_SUBSCRIPTION_SUPERSEDED_STATUS, endedAt: selectedAt },
           });
+          due.workItems.push(...await cancelScheduledPlan(tx, { state: due.state, reason: "kept_current_plan", at: selectedAt, actor: scheduleActor }));
           return {
             outcome: "current" as const,
             plan,
             subscription: currentSubscription,
             transaction: null,
           };
+        }
+
+        // A22-03: a cheaper plan starts next month, without a payment, after the
+        // merchant confirmed it (platform-plan-downgrade.ts). Only an older page
+        // still sends one here.
+        if (isPlanDowngrade(plan, currentSubscription)) {
+          return { outcome: "price_unconfirmed" as const, path: "/billing/plans?error=confirm_price" };
         }
 
         const previousSubscription = activeSubscriptions[0];
@@ -539,8 +557,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
             planId: plan.id,
             // Paid plan changes stay pending until a trusted paid webhook.
             // This preserves the previous active entitlement during checkout.
-            paymentMode: previousSubscription?.paymentMode ?? DEFAULT_BILLING_PAYMENT_MODE,
-            billingCycleDay: previousSubscription?.billingCycleDay ?? 5,
+            ...collectionTerms(previousSubscription),
             status: requiresPayment ? "pending_payment" : "active",
             startedAt: selectedAt,
           },
@@ -549,6 +566,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
         await capturePlanReferral(tx, { pricing, subscriptionId: subscription.id, buyer, now: selectedAt });
 
         if (!requiresPayment) {
+          due.workItems.push(...await cancelScheduledPlan(tx, { state: due.state, reason: "replaced", at: selectedAt, actor: scheduleActor }));
           await tx.vendorSubscription.updateMany({
             where: { vendorId: vendor.id, status: "active", id: { not: subscription.id } },
             data: { status: "ended", endedAt: selectedAt },
@@ -594,6 +612,8 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
                   platformSubscriptionId: subscription.id,
                   billingPlanId: plan.id,
                   billingPlanCode: plan.code,
+                  // A22-03: what decides, when the money arrives, whether the plan starts now.
+                  ...(currentSubscription ? { [CURRENT_PLAN_PRICE_METADATA_KEY]: currentSubscription.plan.monthlyPriceCents } : {}),
                   ...planDiscountMetadata(pricing),
                   ...(stagingLivePlan ? { stagingPayUniPlanPermit: plan.description } : {}),
                   ...(stagingRetry ? {
@@ -614,7 +634,7 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
             action: requiresPayment ? "start_platform_subscription_checkout" : "select_billing_plan_free",
             targetType: "VendorSubscription",
             targetId: subscription.id,
-            before: auditSnapshot({ subscriptions: activeSubscriptions }),
+            before: auditSnapshot({ subscriptions: activeSubscriptions.map((active) => ({ ...active, plan: undefined })) }),
             after: auditSnapshot({
               subscription,
               transaction,
@@ -633,6 +653,8 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
           transaction,
         };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+
+      if (planSchedule) alertDuePlanResult(planSchedule);
 
       if (result.outcome === "stale") {
         const path = await staleCheckoutPath(result.transaction, { id: member.id, label: member.role });

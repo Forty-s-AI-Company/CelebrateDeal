@@ -145,6 +145,7 @@ describe("ledger constraint catalog", () => {
       "Settlement.affiliateManagementFeeCents",
       "Settlement.carriedInCents",
       "Settlement.carriedOutCents",
+      "Settlement.coursePromoterShareCents",
       "Settlement.finalPayoutAmountCents",
       "Settlement.grossRevenueCents",
       "Settlement.monthlyFeeCents",

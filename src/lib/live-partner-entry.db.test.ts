@@ -23,9 +23,10 @@ import { POST as admitCheckout } from "@/app/api/payments/checkout/admission/rou
 import { POST as checkout } from "@/app/api/payments/checkout/route";
 import { createFormSubmissionChatSessionToken, FORM_SUBMISSION_CHAT_SESSION_COOKIE } from "@/lib/form-submission-chat-session";
 import { livePartnerHintCookieName } from "@/lib/live-attendance-cookie";
-import { readLivePartnerRecords } from "@/lib/live-partner-entry";
+import { newerRegistrationEntry, readLivePartnerRecords } from "@/lib/live-partner-entry";
 import { createLiveWatchLinkToken } from "@/lib/live-watch-link-token";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
+import { protectProductDeliveryConfig, validateProductDeliveryDraft } from "@/lib/product-delivery";
 import { ATTRIBUTION_COOKIE, recordLeadAttribution, resolveReferral, resolveTeamFunnelAttribution } from "@/lib/team-funnel-attribution";
 import { hashTeamFunnelLiveShareCode } from "@/lib/team-funnel-live-sharing";
 
@@ -84,6 +85,9 @@ beforeEach(async () => {
   cal = await downline(a, content, second.id, "cal");
 });
 afterEach(async () => {
+  // Course splits reference the team conversion they were made for.
+  await db.courseCommissionLedgerEntry.deleteMany({ where: { vendorId } });
+  await db.courseCommissionAllocation.deleteMany({ where: { vendorId } });
   await db.teamConversionAttribution.deleteMany({ where: { vendorId } });
   await fixture?.cleanup();
   vi.unstubAllEnvs();
@@ -109,6 +113,20 @@ async function register(clue: Clue | null, target = { vendorId, liveId, formId: 
   return submission.id;
 }
 
+async function course(contentOwnerMembershipId = fixture.a.ownerTeamMembershipId) {
+  await db.vendor.update({ where: { id: vendorId }, data: { betaFeatureGrants: { push: "courses" } } });
+  const product = await db.product.create({ data: { vendorId, name: "合成課程", slug: randomUUID(), priceCents: 100_000, inventory: 5, fulfillmentTypeConfirmed: true,
+    commerceDomain: "course", fulfillmentType: "course", courseContentOwnerMembershipId: contentOwnerMembershipId, coursePromoterShareBps: 2_000 } });
+  const delivery = validateProductDeliveryDraft({ fulfillmentType: "course", isActive: true, title: "合成課程入口",
+    destinationUrl: `https://delivery.example.test/course/${product.id}`, instructions: "付款後從學員中心進入。", hostConfirmed: true })!;
+  const allowlist = await db.vendorDeliveryUrlAllowlist.create({ data: { vendorId, hostname: delivery.destinationHostname!, pathPrefix: delivery.destinationPathPrefix!, allowQuery: false, status: "active" } });
+  const configId = randomUUID();
+  await db.productDeliveryConfig.create({ data: { id: configId, vendorId, productId: product.id, allowlistId: allowlist.id, revision: 1, status: "active",
+    fulfillmentType: "course", deliveryKind: delivery.deliveryKind, title: delivery.title,
+    ...protectProductDeliveryConfig(delivery, { vendorId, productId: product.id, configId, revision: 1 }), activatedAt: new Date() } });
+  return product;
+}
+
 /** One browser. `visit` does what the live room does for the page props it gets. */
 function browser(room = "room") {
   const jar = new Map<string, string>();
@@ -125,13 +143,15 @@ function browser(room = "room") {
     }
     return response;
   };
-  const post = (path: string, body: unknown) => new Request(`${ORIGIN}${path}`, {
+  const post = (path: string, body: unknown, query = "") => new Request(`${ORIGIN}${path}`, {
     method: "POST",
-    headers: { origin: ORIGIN, referer: `${ORIGIN}/live/${room}`, "content-type": "application/json", "x-celebratedeal-client": "web", cookie: cookieHeader(), ...(entryAge ? { "x-celebratedeal-entry-age": entryAge } : {}) },
+    headers: { origin: ORIGIN, referer: `${ORIGIN}/live/${room}${query}`, "content-type": "application/json", "x-celebratedeal-client": "web", cookie: cookieHeader(), ...(entryAge ? { "x-celebratedeal-entry-age": entryAge } : {}) },
     body: JSON.stringify(body),
   });
   const records = () => readLivePartnerRecords({ vendorId, liveId, cookieHeader: cookieHeader() });
-  const click = async (body: Record<string, unknown>, query = "") => keep(await affiliateClick(post(`/api/affiliate-clicks${query}`, { vendorId, liveId, visitorId: "browser", landingPath: "/live/room", ...body })));
+  const click = async (body: Record<string, unknown>, query = "") => keep(await affiliateClick(post(`/api/affiliate-clicks${query}`, { vendorId, liveId, visitorId: "browser", landingPath: "/live/room", ...body },
+    // `ref` stays in the room's address, which the browser sends as the Referer.
+    body.referralCode ? `?ref=${encodeURIComponent(String(body.referralCode))}` : "")));
   return {
     jar,
     records,
@@ -156,26 +176,31 @@ function browser(room = "room") {
       return known.registration ? click({ registration: true }) : keep(await directEntry(post("/api/affiliate-attribution/direct-entry", {})));
     },
     /** Registers with the form inside the room, whose URL no longer has the share code. */
-    async registerInRoom(query = "", path?: string) {
+    async registerInRoom(query = "", path?: string, body: Record<string, unknown> = {}, email = `${randomUUID()}@example.test`) {
       await db.registrationForm.update({ where: { id: fixture.a.formId }, data: { projectId: null, fields: [{ key: "name", label: "姓名", type: "text", required: true }, { key: "email", label: "Email", type: "email", required: true }] } });
       const live = await db.live.update({ where: { id: liveId }, data: { formId: fixture.a.formId }, select: { slug: true, formId: true } });
-      const email = `${randomUUID()}@example.test`;
-      const request = post("/api/form-submissions", { formId: live.formId, liveId, payload: { name: "合成觀眾", email } });
+      const request = post("/api/form-submissions", { formId: live.formId, liveId, payload: { name: "合成觀眾", email }, ...body });
       request.headers.set("referer", `${ORIGIN}${path ?? `/live/${live.slug}`}${query}`);
-      const response = await submitForm(request);
+      const response = keep(await submitForm(request));
       expect(response.status).toBe(200);
-      return db.formSubmission.findFirstOrThrow({ where: { email }, select: { id: true, teamAttribution: { select: { promoterMembershipId: true, contentOwnerMembershipId: true } } } });
+      return db.formSubmission.findFirstOrThrow({ where: { email }, select: { id: true, affiliateClickId: true, teamAttribution: { select: { promoterMembershipId: true, contentOwnerMembershipId: true } } } });
     },
     async press(clue: Clue = {}) {
       const response = await productDestination(post("/api/live-product-destination", { vendorId, liveId, productId: fixture.a.productId, ...clue }));
       expect(response.status).toBe(200);
       return (await response.json() as { destination: { productId: string } | null }).destination?.productId ?? null;
     },
+    /** A course of the upline's with a 20% promoter share, through the same checkout. */
+    async buyCourse(contentOwnerMembershipId?: string) {
+      await this.buy((await course(contentOwnerMembershipId)).id, null);
+      const { id } = await db.paymentTransaction.findFirstOrThrow({ where: { vendorId }, orderBy: { createdAt: "desc" } });
+      return { transactionId: id };
+    },
     /** Buys through the real checkout and paid webhook; returns who the server credited. */
-    async buy(productId: string) {
+    async buy(productId: string, delivery: object | null = shipping) {
       const admission = keep(await admitCheckout(post("/api/payments/checkout/admission", { vendorId, productId })));
       const { admissionToken, idempotencyKey } = await admission.json() as { admissionToken: string; idempotencyKey: string };
-      const response = await checkout(post("/api/payments/checkout", { vendorId, productId, admissionToken, idempotencyKey, buyer, shipping }));
+      const response = await checkout(post("/api/payments/checkout", { vendorId, productId, admissionToken, idempotencyKey, buyer, ...(delivery ? { shipping: delivery } : {}) }));
       expect(response.status).toBe(200);
       const { transactionId } = await response.json() as { transactionId: string };
       const payment = await db.paymentTransaction.findUniqueOrThrow({ where: { id: transactionId } });
@@ -485,6 +510,283 @@ describe("registering inside the room", () => {
     expect((await forged.registerInRoom()).teamAttribution).toBeNull();
     await db.partnerLiveShare.update({ where: { id: bea.shareId }, data: { isEnabled: false } });
     expect((await viewer.registerInRoom()).teamAttribution).toBeNull();
+  });
+});
+
+// Owner rule 2026-12-29 (A22-04): the page the viewer last registered on gets the sale.
+describe("a viewer who clicked cal's link first and then registers through bea", () => {
+  const outside = () => fixture.a.productId;
+  const clickedCal = async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(cal));
+    return viewer;
+  };
+  const verify = async (viewer: ReturnType<typeof browser>, id: string) => {
+    await db.formSubmission.update({ where: { id }, data: { verificationStatus: "VERIFIED", verifiedAt: new Date() } });
+    viewer.holdRegistration(id);
+  };
+  const BEA = () => ({ team: bea.membershipId, affiliate: bea.affiliateId });
+
+  it.each([
+    ["promo page", () => ({ path: `/p/${bea.pageSlug}`, body: {} })],
+    ["live share link", () => ({ path: "/live/room", body: { shareCode: bea.shareCode } })],
+  ])("counts for bea in the click, the lead, the sale and the commission (%s)", async (_name, form) => {
+    const viewer = await clickedCal();
+    const registration = await viewer.registerInRoom("", form().path, form().body);
+    expect(registration.teamAttribution).toMatchObject({ promoterMembershipId: bea.membershipId });
+    const click = await db.affiliateClick.findUniqueOrThrow({ where: { id: registration.affiliateClickId! }, include: { teamAttribution: true } });
+    expect(click).toMatchObject({ vendorId, liveId, affiliateId: bea.affiliateId, referralCode: bea.code, teamAttribution: { promoterMembershipId: bea.membershipId } });
+
+    // Buys an ordinary product at once, before the e-mail is verified and without any other click.
+    expect(await viewer.buy(outside())).toMatchObject(BEA());
+    await verify(viewer, registration.id);
+    expect(await viewer.buy(outside())).toEqual({ ...BEA(), formSubmissionId: registration.id });
+  });
+
+  it("also when the registration was verified on the device that still has cal's click", async () => {
+    const device = await clickedCal();
+    const { id } = await browser().registerInRoom("", `/p/${bea.pageSlug}`);
+    await verify(device, id);
+    expect(await device.buy(outside())).toEqual({ ...BEA(), formSubmissionId: id });
+    // And on a device that never had a click.
+    const fresh = browser();
+    await verify(fresh, id);
+    expect(await fresh.buy(outside())).toEqual({ ...BEA(), formSubmissionId: id });
+  });
+
+  it("pays nobody, not cal, when bea has no active promoter account", async () => {
+    await db.affiliate.update({ where: { id: bea.affiliateId }, data: { isActive: false } });
+    const [viewer, device] = [await clickedCal(), await clickedCal()];
+    const { id } = await viewer.registerInRoom("", `/p/${bea.pageSlug}`);
+    expect(await viewer.buy(outside())).toMatchObject({ team: bea.membershipId, affiliate: null });
+    await verify(device, id);
+    expect(await device.buy(outside())).toMatchObject({ team: bea.membershipId, affiliate: null });
+  });
+
+  it("keeps the rule for a link of cal clicked after the registration", async () => {
+    const viewer = browser();
+    const { id } = await viewer.registerInRoom("", `/p/${bea.pageSlug}`);
+    await verify(viewer, id);
+    await viewer.visit(viaShare(cal));
+    expect(await viewer.buy(outside())).toMatchObject({ team: bea.membershipId, affiliate: cal.affiliateId });
+  });
+
+  it("counts for cal when the address of bea's page itself names cal, and only then", async () => {
+    const viewer = browser();
+    const named = await viewer.registerInRoom(`?ref=${cal.code}`, `/p/${bea.pageSlug}`);
+    expect(named.teamAttribution).toMatchObject({ promoterMembershipId: cal.membershipId });
+    expect(await viewer.buy(outside())).toMatchObject({ team: cal.membershipId, affiliate: cal.affiliateId });
+    // A code that is only in the request body is not in the address.
+    const body = await browser().registerInRoom("", `/p/${bea.pageSlug}`, { referralCode: cal.code });
+    expect(body.teamAttribution).toMatchObject({ promoterMembershipId: bea.membershipId });
+  });
+
+  it("keeps the last click for a buyer who never registered", async () => {
+    const viewer = await clickedCal();
+    await viewer.visit(viaShare(bea));
+    expect(await viewer.buy(outside())).toEqual({ ...BEA(), formSubmissionId: null });
+    await viewer.visit(viaShare(cal));
+    expect(await viewer.buy(outside())).toEqual({ team: cal.membershipId, affiliate: cal.affiliateId, formSubmissionId: null });
+  });
+
+  it("does not count the same visit twice, and a repeated registration keeps the first downline", async () => {
+    const viewer = browser();
+    await viewer.visit(viaShare(bea));
+    const clicks = () => db.affiliateClick.count({ where: { vendorId, liveId } });
+    expect(await clicks()).toBe(1);
+    const email = `${randomUUID()}@example.test`;
+    const first = await viewer.registerInRoom("", undefined, {}, email);
+    expect(await clicks()).toBe(1);
+    await viewer.visit(viaShare(cal));
+    expect((await viewer.registerInRoom("", `/p/${cal.pageSlug}`, {}, email)).teamAttribution).toEqual(first.teamAttribution);
+    // Registering again on bea's page is bea's newest entry.
+    await viewer.registerInRoom("", `/p/${bea.pageSlug}`, {}, email);
+    await verify(viewer, first.id);
+    expect(await viewer.buy(outside())).toMatchObject(BEA());
+  });
+});
+
+// Review M-1: whoever registered last in this browser, also with an e-mail that
+// was registered through cal before, gets the click, the sale, the course
+// share and the commission. The lead snapshot itself is never rewritten.
+describe("a viewer who registered through cal and then registers through bea", () => {
+  type Viewer = ReturnType<typeof browser>;
+  const newEmail = () => `${randomUUID()}@example.test`;
+  const verify = async (viewer: Viewer, id: string) => {
+    await db.formSubmission.update({ where: { id }, data: { verificationStatus: "VERIFIED", verifiedAt: new Date() } });
+    viewer.holdRegistration(id);
+  };
+  const onPageOf = (viewer: Viewer, who: Downline, email = newEmail()) => viewer.registerInRoom("", `/p/${who.pageSlug}`, {}, email);
+  const registeredWithCal = async () => {
+    const [viewer, email] = [browser(), newEmail()];
+    const registration = await onPageOf(viewer, cal, email);
+    await verify(viewer, registration.id);
+    return { viewer, email, id: registration.id };
+  };
+  const expectBea = async (viewer: Viewer) => {
+    expect(await viewer.buy(fixture.a.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+    const { transactionId } = await viewer.buyCourse();
+    expect(await split(transactionId)).toEqual([[fixture.a.ownerTeamMembershipId, 80_000], [bea.membershipId, 20_000]]);
+  };
+  beforeEach(async () => { await db.product.update({ where: { id: fixture.a.productId }, data: { inventory: 20 } }); });
+  const split = async (paymentTransactionId: string) => (await db.courseCommissionAllocation.findMany({ where: { vendorId, paymentTransactionId }, orderBy: { amountCents: "desc" } }))
+    .map((row) => [row.recipientMembershipId, row.amountCents]);
+
+  it("A. in the same browser, directly on bea's page", async () => {
+    const { viewer, email, id } = await registeredWithCal();
+    const again = await onPageOf(viewer, bea, email);
+    expect(again.id).toBe(id);
+    expect(again.teamAttribution).toMatchObject({ promoterMembershipId: cal.membershipId });
+    // The browser proves it is the registrant, so the source of the registration follows.
+    expect(await db.affiliateClick.findUniqueOrThrow({ where: { id: again.affiliateClickId! } })).toMatchObject({ affiliateId: bea.affiliateId });
+    expect(await viewer.press()).toBe(bea.productId);
+    await expectBea(viewer);
+    // Coming back to the room, or directly, changes nothing.
+    await viewer.visit();
+    await viewer.reset();
+    await expectBea(viewer);
+  });
+
+  it("B. in the same browser, after entering through bea's link", async () => {
+    for (const clue of [viaShare(bea), viaPage(bea)]) {
+      const { viewer, email } = await registeredWithCal();
+      await viewer.visit(clue);
+      await viewer.registerInRoom(clue.sourcePage ? `?sourcePage=${clue.sourcePage}&ref=${clue.referralCode}` : "", undefined, {}, email);
+      await expectBea(viewer);
+    }
+  });
+
+  it("C and D. on another device without a verified registration, through the link or directly", async () => {
+    const { email } = await registeredWithCal();
+    const linked = browser();
+    await linked.visit(viaShare(bea));
+    await linked.registerInRoom("", undefined, {}, email);
+    await expectBea(linked);
+    const direct = browser();
+    await onPageOf(direct, bea, email);
+    await expectBea(direct);
+  });
+
+  it("E. for another live, still unverified, while the browser holds cal's registration", async () => {
+    const viewer = browser();
+    viewer.holdRegistration(await register(viaPage(cal), { vendorId, liveId: fixture.a.liveId, formId: fixture.a.formId }));
+    await onPageOf(viewer, bea);
+    await expectBea(viewer);
+  });
+
+  it("keeps bea's registration for the sale and only gives the commission to a link clicked afterwards", async () => {
+    const { viewer, email } = await registeredWithCal();
+    await onPageOf(viewer, bea, email);
+    await viewer.visit(viaPage(bea));
+    await expectBea(viewer);
+    await viewer.visit(viaShare(cal));
+    expect(await viewer.buy(fixture.a.productId)).toMatchObject({ team: bea.membershipId, affiliate: cal.affiliateId });
+    // Without a registration there, a link alone never moves the sale.
+    const other = await registeredWithCal();
+    await other.viewer.visit(viaShare(bea));
+    expect(await other.viewer.buy(fixture.a.productId)).toMatchObject({ team: cal.membershipId, affiliate: bea.affiliateId });
+  });
+
+  it("changes nothing for the registrant when somebody else sends the same e-mail on bea's page", async () => {
+    const { viewer, email, id } = await registeredWithCal();
+    const before = await db.formSubmission.findUniqueOrThrow({ where: { id }, include: { teamAttribution: true } });
+    const stranger = browser();
+    await onPageOf(stranger, bea, email);
+    // Not even with a verified registration of the stranger's own.
+    const second = await registeredWithCal();
+    await onPageOf(second.viewer, bea, email);
+    expect(await db.formSubmission.findUniqueOrThrow({ where: { id }, include: { teamAttribution: true } })).toMatchObject({ affiliateClickId: before.affiliateClickId, teamAttribution: before.teamAttribution });
+    expect(await viewer.buy(fixture.a.productId)).toMatchObject({ team: cal.membershipId, affiliate: cal.affiliateId });
+  });
+
+  it("answers bea's page alike for a new e-mail, one of hers and one of cal's", async () => {
+    const { email } = await registeredWithCal();
+    const cookies = async (address: string) => {
+      const viewer = browser();
+      await onPageOf(viewer, bea, address);
+      return [...viewer.jar.keys()].filter((name) => name !== "celebratedeal_form_submission_line_binding").sort();
+    };
+    const hers = newEmail();
+    const fresh = await cookies(hers);
+    expect(fresh).toContain(ATTRIBUTION_COOKIE);
+    expect(await cookies(hers)).toEqual(fresh);
+    expect(await cookies(email)).toEqual(fresh);
+  });
+
+  it("counts from the registration, not from an older click it kept, for 30 days (recheck R-m2)", async () => {
+    const { viewer, email } = await registeredWithCal();
+    await viewer.visit(viaShare(bea));
+    // The click already names bea, so registering again keeps that click.
+    await viewer.registerInRoom("", undefined, {}, email);
+    const kept = await db.affiliateClick.findFirstOrThrow({ where: { vendorId, liveId, affiliateId: bea.affiliateId }, orderBy: { createdAt: "desc" } });
+    await db.affiliateClick.update({ where: { id: kept.id }, data: { createdAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1_000) } });
+    await expectBea(viewer);
+  });
+
+  it("keeps the verified lead for a course of another instructor, and still completes it (recheck R-m4 1)", async () => {
+    const { viewer, email } = await registeredWithCal();
+    await onPageOf(viewer, bea, email);
+    const { transactionId } = await viewer.buyCourse(cal.membershipId);
+    const payment = await db.paymentTransaction.findUniqueOrThrow({ where: { id: transactionId } });
+    expect(payment.status).toBe("paid");
+    expect(payment.metadata).not.toHaveProperty("teamConversionClickId");
+    expect(await split(transactionId)).toEqual([[cal.membershipId, 100_000]]);
+  });
+
+  it("books a repeated paid notice of a frozen newer registration the same way (recheck R-m4 2)", async () => {
+    const { viewer, email } = await registeredWithCal();
+    await onPageOf(viewer, bea, email);
+    const { transactionId } = await viewer.buyCourse();
+    const payment = await db.paymentTransaction.findUniqueOrThrow({ where: { id: transactionId } });
+    expect(payment.metadata).toHaveProperty("teamConversionClickId");
+    const conversion = await db.teamConversionAttribution.findUniqueOrThrow({ where: { vendorId_paymentTransactionId: { vendorId, paymentTransactionId: transactionId } } });
+    await processPaymentWebhook(PaymentWebhookPayload.parse({ provider: "demo", eventType: "paid", eventId: `paid-${randomUUID()}`, vendorId, orderNumber: payment.orderNumber, grossAmountCents: payment.grossAmountCents }));
+    expect(await db.teamConversionAttribution.findMany({ where: { vendorId, paymentTransactionId: transactionId } })).toEqual([conversion]);
+    expect(await split(transactionId)).toEqual([[fixture.a.ownerTeamMembershipId, 80_000], [bea.membershipId, 20_000]]);
+  });
+
+  it("gives the course to the instructor, not back to the lead, when the newer registration's downline left (recheck R-m4 3)", async () => {
+    const { viewer, email } = await registeredWithCal();
+    await onPageOf(viewer, bea, email);
+    await db.teamMembership.update({ where: { id: bea.membershipId }, data: { status: "INACTIVE", leftAt: new Date() } });
+    const { transactionId } = await viewer.buyCourse();
+    expect((await db.paymentTransaction.findUniqueOrThrow({ where: { id: transactionId } })).status).toBe("paid");
+    expect(await split(transactionId)).toEqual([[fixture.a.ownerTeamMembershipId, 100_000]]);
+    expect(await db.teamConversionAttribution.count({ where: { vendorId, paymentTransactionId: transactionId } })).toBe(0);
+  });
+
+  it("lets a funnel of one sales project ignore a newer registration of another (recheck R-m1)", async () => {
+    const { viewer, email } = await registeredWithCal();
+    await onPageOf(viewer, bea, email);
+    const lead = await db.teamLeadAttribution.findFirstOrThrow({ where: { vendorId, promoterMembershipId: cal.membershipId }, orderBy: { attributedAt: "desc" } });
+    const project = (name: string) => db.salesProject.create({ data: { vendorId, name, slug: randomUUID(), mode: "live_course", primaryFlow: "live" } });
+    const [p, q] = [await project("P"), await project("Q")];
+    const scope = { vendorId, cookieHeader: [...viewer.jar].map(([name, value]) => `${name}=${value}`).join("; ") };
+    // Outside a funnel any project counts; inside one only the funnel's own.
+    expect(await newerRegistrationEntry(scope, lead)).toMatchObject({ record: { promoterMembershipId: bea.membershipId } });
+    expect(await newerRegistrationEntry(scope, lead, { projectId: p.id })).toBeNull();
+    await db.live.update({ where: { id: liveId }, data: { projectId: q.id } });
+    expect(await newerRegistrationEntry(scope, lead, { projectId: p.id })).toBeNull();
+    expect(await newerRegistrationEntry(scope, lead, { projectId: q.id })).toMatchObject({ record: { promoterMembershipId: bea.membershipId } });
+  });
+
+  it("marks the click of the same promoter as converted (M-2)", async () => {
+    const viewer = browser();
+    await viewer.visit(viaPage(bea));
+    const { id } = await viewer.registerInRoom(`?sourcePage=${bea.pageSlug}&ref=${bea.code}`);
+    await verify(viewer, id);
+    expect(await viewer.buy(fixture.a.productId)).toMatchObject({ team: bea.membershipId, affiliate: bea.affiliateId });
+    const clicks = await db.affiliateClick.findMany({ where: { vendorId, liveId } });
+    expect(clicks).toHaveLength(1);
+    expect(clicks[0]!.convertedAt).not.toBeNull();
+  });
+
+  it("stores no promoter click as the source of a downline without a promoter account (m-1)", async () => {
+    await db.teamMembership.update({ where: { id: bea.membershipId }, data: { affiliateId: null } });
+    const { viewer, email } = await registeredWithCal();
+    expect((await onPageOf(viewer, bea)).affiliateClickId).toBeNull();
+    expect((await onPageOf(viewer, bea, email)).affiliateClickId).toBeNull();
+    expect(await viewer.buy(fixture.a.productId)).toMatchObject({ team: bea.membershipId, affiliate: null });
   });
 });
 

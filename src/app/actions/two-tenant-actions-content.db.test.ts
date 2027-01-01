@@ -851,12 +851,14 @@ describe("billing plan selection (platform catalog, n.a. for foreign ids) only e
   it("selecting a free plan replaces tenant A's subscription and leaves tenant B's active and pending subscriptions alone", async () => {
     const f = view();
     const key = randomUUID();
-    const [free, other] = await Promise.all([
+    const [free, other, previous] = await Promise.all([
       db.billingPlan.create({ data: { name: "合成免費方案", code: `tt-free-${key}`, monthlyPriceCents: 0, includedCredits: 10 } }),
       db.billingPlan.create({ data: { name: "合成付費方案", code: `tt-paid-${key}`, monthlyPriceCents: 100_000 } }),
+      // Not a paid plan: leaving a paid plan for a cheaper one waits for next month (A22-03).
+      db.billingPlan.create({ data: { name: "合成舊免費方案", code: `tt-old-free-${key}`, monthlyPriceCents: 0 } }),
     ]);
     for (const t of [f.a, f.b]) {
-      await db.vendorSubscription.create({ data: { vendorId: t.vendor.id, planId: other.id, paymentMode: "platform", status: "active" } });
+      await db.vendorSubscription.create({ data: { vendorId: t.vendor.id, planId: previous.id, paymentMode: "platform", status: "active" } });
       await db.vendorSubscription.create({ data: { vendorId: t.vendor.id, planId: other.id, paymentMode: "platform", status: "pending_payment" } });
     }
     prepare(f.a.actors.owner);
@@ -868,7 +870,7 @@ describe("billing plan selection (platform catalog, n.a. for foreign ids) only e
     expect(await snapshot(f.b.vendor.id)).toBe(beforeB);
     expect((await db.vendorSubscription.findMany({ where: { vendorId: f.a.vendor.id }, orderBy: { status: "asc" } })).map((row) => [row.planId, row.status])).toEqual([
       [free.id, "active"],
-      [other.id, "ended"],
+      [previous.id, "ended"],
       [other.id, "payment_superseded"],
     ]);
     expect(await db.vendorUsageLimit.findUniqueOrThrow({ where: { vendorId: f.a.vendor.id } })).toMatchObject({ billingPlanId: free.id, creditsLimit: 10 });

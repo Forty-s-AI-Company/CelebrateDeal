@@ -1,9 +1,10 @@
 import type { Prisma, Settlement } from "@prisma/client";
 
 import { monthRange, SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
+import { readCourseSharesOfMonth, withheldPromoterShareCents } from "@/lib/course-share-month";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { isSettlementRevenuePayment, SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere, utcMonthKey } from "@/lib/settlement-month-scope";
-import { platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
+import { courseSharePayerOf, platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
 import {
   OVERSOLD_RECONCILIATION_EVENT_PREFIX,
   openOversoldReconciliationWhere,
@@ -31,7 +32,7 @@ import { SettlementStreamUsageError } from "@/lib/stream-usage-reconciliation";
 type SettlementPeriodDb = Pick<Prisma.TransactionClient, "settlement">;
 type CarryForwardDb = Pick<Prisma.TransactionClient, "settlement" | "settlementAdjustmentLedgerEntry">;
 type LockInputsDb = Pick<Prisma.TransactionClient, "refundRecord" | "settlementAdjustmentLedgerEntry">;
-type LockGuardDb = LockInputsDb & Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction" | "settlement" | "vendorSubscription">;
+type LockGuardDb = LockInputsDb & Pick<Prisma.TransactionClient, "webhookEvent" | "paymentTransaction" | "settlement" | "vendorSubscription" | "$queryRaw">;
 
 export const NEGATIVE_BALANCE_CARRY_FORWARD = "negative_balance_carry_forward";
 
@@ -218,9 +219,9 @@ export async function assertSettlementInputsUnchanged(
 }
 
 type LockedAmounts = Record<
-  "grossRevenueCents" | "refundAmountCents" | "payoutableAmountCents" | "carriedInCents" | "paymentGatewayFeeCents" | "transactionServiceFeeCents",
+  "grossRevenueCents" | "refundAmountCents" | "payoutableAmountCents" | "carriedInCents" | "paymentGatewayFeeCents" | "transactionServiceFeeCents" | "coursePromoterShareCents",
   bigint | number
->;
+> & Pick<Settlement, "coursePromoterPayer">;
 
 /**
  * A20-11: the payments of this month, and the fees recorded on them, must be
@@ -230,15 +231,17 @@ type LockedAmounts = Record<
  * gross before refunds, and the untruncated net (the stored fee columns are
  * cut at 0). Whether the month pays its net out comes from the plan that
  * covered it, never from the draft's own zeros (review MINOR-3): a
- * merchant-collected (byo) month must have paid out nothing.
+ * merchant-collected (byo) month must have paid out nothing but the students'
+ * course shares it gives back. Those shares, and who pays them, must be the
+ * draft's as well (A22-06). Returns the shares, so the lock pays exactly them.
  */
 async function assertSettlementPaymentsUnchanged(
-  tx: Pick<Prisma.TransactionClient, "paymentTransaction" | "refundRecord" | "vendorSubscription">,
+  tx: Pick<Prisma.TransactionClient, "paymentTransaction" | "refundRecord" | "vendorSubscription" | "$queryRaw">,
   settlement: Pick<Settlement, "vendorId" | "monthKey"> & LockedAmounts,
 ) {
   const { vendorId, monthKey } = settlement;
   const range = monthRange(monthKey);
-  const [plan, payments, refunds] = await Promise.all([
+  const [plan, payments, refunds, courseShares] = await Promise.all([
     settlementMonthPlan(tx, vendorId, range),
     tx.paymentTransaction.aggregate({
       where: {
@@ -252,16 +255,25 @@ async function assertSettlementPaymentsUnchanged(
       where: { vendorId, monthKey, status: "processed", paymentTransaction: SETTLEMENT_REVENUE_TRANSACTION_WHERE },
       _sum: { gatewayFeeRefundCents: true, platformFeeRefundCents: true },
     }),
+    readCourseSharesOfMonth(tx, { vendorId, monthKey }),
   ]);
-  const amount = (field: keyof LockedAmounts) => ledgerCentsToNumber(settlement[field]);
+  const amount = (field: Exclude<keyof LockedAmounts, "coursePromoterPayer">) => ledgerCentsToNumber(settlement[field]);
   if ((payments._sum.grossAmountCents ?? 0) !== amount("grossRevenueCents") + amount("refundAmountCents")) {
     throw new SettlementInputsChangedError();
   }
   const settledNetCents = amount("payoutableAmountCents") - amount("carriedInCents");
   const feeCents = (payments._sum.gatewayFeeCents ?? 0) - (refunds._sum.gatewayFeeRefundCents ?? 0)
     + (payments._sum.platformFeeCents ?? 0) - (refunds._sum.platformFeeRefundCents ?? 0);
-  const netCents = platformCollects(plan) ? amount("grossRevenueCents") - feeCents : 0;
+  const withheldCents = withheldPromoterShareCents(courseShares);
+  const netCents = (platformCollects(plan) ? amount("grossRevenueCents") - feeCents : 0) - withheldCents;
   if (settledNetCents !== netCents) throw new SettlementInputsChangedError();
+  // A draft written before A22-06 names no payer; it can only be locked while there is no course share in it.
+  const coursePromoterPayer = courseSharePayerOf(plan);
+  if (withheldCents !== amount("coursePromoterShareCents")
+    || (settlement.coursePromoterPayer !== coursePromoterPayer && (settlement.coursePromoterPayer !== null || courseShares.length > 0))) {
+    throw new SettlementInputsChangedError();
+  }
+  return { courseShares, coursePromoterPayer };
 }
 
 export class SettlementCarrySourceOpenError extends Error {
@@ -398,8 +410,8 @@ export async function openOversoldRefundsBlockingLock(
  * Every check a settlement must pass inside its Serializable lock
  * transaction: the month is over (A20-11), every earlier month whose negative
  * balance it deducts is locked (A20-11 round 2), unchanged refunds and carries
- * (F-039) and payments (A20-11), and every oversold refund that this month
- * could pay out already booked (A9-01).
+ * (F-039), payments (A20-11) and course shares (A22-06), and every oversold
+ * refund that this month could pay out already booked (A9-01).
  */
 export async function assertSettlementLockable(
   tx: LockGuardDb,
@@ -408,8 +420,9 @@ export async function assertSettlementLockable(
   if (!settlementMonthEnded(settlement.monthKey, new Date())) throw new SettlementMonthNotEndedError();
   if ((await openCarrySourceMonths(tx, settlement)).length > 0) throw new SettlementCarrySourceOpenError();
   await assertSettlementInputsUnchanged(tx, settlement);
-  await assertSettlementPaymentsUnchanged(tx, settlement);
+  const courseShares = await assertSettlementPaymentsUnchanged(tx, settlement);
   if (await openOversoldRefundsBlockingLock(tx, settlement) > 0) throw new SettlementOversoldRefundPendingError();
+  return courseShares;
 }
 
 /** The settlements page error code of a refused lock, or null for any other error. */

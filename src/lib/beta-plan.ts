@@ -8,11 +8,12 @@
 
 /** What Growth includes each month. The beta plan always includes the same (O-22). */
 export const GROWTH_PLAN_QUOTA = {
-  includedStreamMinutes: 90_000,
+  includedStreamMinutes: 60_000,
   includedStorageMinutes: 3_000,
   includedCredits: 20_000,
   includedEvents: 80,
   includedAffiliates: 30,
+  includedEmails: 30_000,
 } as const;
 
 export const BETA_PLAN_CODE = "beta-growth";

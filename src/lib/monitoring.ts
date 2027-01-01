@@ -49,6 +49,9 @@ const SAFE_CONTEXT_KEYS = new Set([
   // A8-03: server-generated RefundRecord id (cuid), so an unbooked PayUni
   // refund stays traceable even when its reconciliation event was not written.
   "refundRecordId",
+  // A22-04: server-generated PaymentTransaction id (cuid) of a chargeback
+  // notice with nothing to correct, so finance finds the order.
+  "paymentTransactionId",
   // A9-03: how many rows of a personal-data export fell back to masked values.
   // A count only.
   "undecryptableCount",
