@@ -103,7 +103,7 @@ describe("public Funnel runtime", () => {
     expect(resolveFunnelDeadline({ steps, requestedStepId: "opt_in", operations: { ...base, deadline: { ...base.deadline, enabled: true, expiresAt: "not-a-date" } } })).toEqual({ status: "unavailable" });
     expect(resolveFunnelDeadline({ steps, requestedStepId: "opt_in", operations: { ...base, deadline: { ...base.deadline, enabled: true, expiresAt: null } } })).toEqual({ status: "unavailable" });
     expect(resolveFunnelDeadline({ steps, requestedStepId: "opt_in", operations: { ...base, deadline: { ...base.deadline, enabled: false, expiresAt: null } }, now: new Date("2026-09-17T02:00:00.000Z") }).status).toBe("render");
-    expect(resolveFunnelDeadline({ steps, requestedStepId: "opt_in", operations: { ...base, deadline: { ...base.deadline, enabled: true, expiresAt: "2027-09-17T10:00:00+08:00" } } } ).status).toBe("render");
+    expect(resolveFunnelDeadline({ steps, requestedStepId: "opt_in", operations: { ...base, deadline: { ...base.deadline, enabled: true, expiresAt: "2027-09-17T10:00:00+08:00" } }, now: new Date("2026-09-17T02:00:00.000Z") }).status).toBe("render");
     const missingTarget = { ...base, deadline: { ...base.deadline, enabled: true, expiresAt: "2026-09-17T10:00:00+08:00", behavior: "redirect" as const, redirectPath: "missing" } };
     expect(resolveFunnelDeadline({ steps, requestedStepId: "opt_in", operations: missingTarget, now: new Date("2026-09-17T02:00:00.000Z") })).toEqual({ status: "closed" });
     const sameTarget = { ...missingTarget, deadline: { ...missingTarget.deadline, redirectPath: "opt-in" } };
