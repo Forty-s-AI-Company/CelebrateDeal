@@ -47,6 +47,7 @@ describe("/mfa/verify return path", () => {
     ["rate_limited", "請稍後再試"],
     ["locked", "已暫停 1 小時"],
     ["temporarily_unavailable", "聯絡平台客服"],
+    ["expired", "頁面停留太久"],
   ])("錯誤碼 %s 對應白話文案", async (error, text) => {
     const html = renderToStaticMarkup(await MfaVerifyPage({ searchParams: Promise.resolve({ error }) }));
     expect(html).toContain('role="alert"');

@@ -9,6 +9,7 @@ const errorMessages: Record<string, string> = {
   expired: "這個重設連結已失效，請重新申請。",
   rate_limited: "嘗試次數過多，請稍候再試。",
   temporarily_unavailable: "目前無法處理，請稍候再試。",
+  form_expired: "頁面停留太久，為了安全已經失效。請重新輸入新密碼再送出一次。",
 };
 
 export default async function PasswordResetConfirmPage({

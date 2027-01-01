@@ -19,8 +19,10 @@ import {
   assertServerActionSecurity,
   CSRF_FIELD_NAME,
   getCsrfToken,
+  InvalidCsrfTokenError,
   verifyCsrfToken,
 } from "@/lib/csrf";
+import { InvalidCsrfTokenError as InvalidCsrfTokenErrorFromModule } from "@/lib/csrf-error";
 
 function setRequestContext(headerValues: Record<string, string> = {}, sessionValue = "session-a") {
   requestContext.headerValues = headerValues;
@@ -253,5 +255,34 @@ describe("assertServerActionSecurity", () => {
     formData.set(CSRF_FIELD_NAME, "invalid");
 
     await expect(assertServerActionSecurity(formData)).rejects.toThrow("Invalid CSRF token.");
+  });
+
+  it("reports a missing, invalid or expired token as InvalidCsrfTokenError with the unchanged message", async () => {
+    setRequestContext({ host: "request.example.test", origin: "https://configured.example.test" });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-31T00:00:00.000Z"));
+    const expired = new FormData();
+    expired.set(CSRF_FIELD_NAME, await getCsrfToken());
+    vi.setSystemTime(new Date("2026-12-31T02:00:01.000Z"));
+    const invalid = new FormData();
+    invalid.set(CSRF_FIELD_NAME, "invalid");
+
+    for (const formData of [new FormData(), invalid, expired]) {
+      const error = await assertServerActionSecurity(formData).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(InvalidCsrfTokenError);
+      expect(error).toBeInstanceOf(InvalidCsrfTokenErrorFromModule);
+      expect((error as Error).message).toBe("Invalid CSRF token.");
+    }
+  });
+
+  it("reports a cross-origin request as a plain origin error, never InvalidCsrfTokenError", async () => {
+    setRequestContext({ host: "request.example.test", origin: "https://attacker.example.test" });
+    const formData = new FormData();
+    formData.set(CSRF_FIELD_NAME, "invalid");
+
+    const error = await assertServerActionSecurity(formData).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(InvalidCsrfTokenError);
+    expect((error as Error).message).toBe("Invalid request origin.");
   });
 });

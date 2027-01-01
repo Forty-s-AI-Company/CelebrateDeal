@@ -19,6 +19,7 @@ import { getCanonicalAppUrl } from "@/lib/app-url";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getLoginSourceLimit, loginAuditEmail, loginSourceEmailRateLimitKey, MAX_LOGIN_EMAIL_LENGTH } from "@/lib/auth-rate-limits";
 import { assertServerActionSecurity } from "@/lib/csrf";
+import { InvalidCsrfTokenError } from "@/lib/csrf-error";
 import { getDb } from "@/lib/db";
 import { isAllowedSmokeTestRecipient } from "@/lib/email";
 import { isPasswordResetSmokeEnabled } from "@/lib/password-reset-smoke-policy";
@@ -61,8 +62,32 @@ function forwardedRequestHeaders(headerStore: Awaited<ReturnType<typeof headers>
   return copyTrustedClientIpHeaders(headerStore);
 }
 
+/**
+ * A sign-in, password-reset or MFA form left open longer than the CSRF token
+ * lives (2 hours) fails only the token check. The visitor goes back to the
+ * form with an error code instead of the generic error page; nothing else in
+ * the action runs. Every other failure, the cross-origin check included,
+ * still throws unchanged.
+ * redirect() stays outside the try block (it throws NEXT_REDIRECT).
+ */
+async function assertPreSessionFormSecurity(formData: FormData, staleFormPath: string) {
+  let staleToken = false;
+  try {
+    await assertServerActionSecurity(formData);
+  } catch (error) {
+    if (!(error instanceof InvalidCsrfTokenError)) throw error;
+    staleToken = true;
+  }
+  if (staleToken) redirect(staleFormPath);
+}
+
+function loginStaleFormPath(formData: FormData) {
+  const next = safeInternalPath(text(formData, "next"), "");
+  return `/login?error=expired${next ? `&next=${encodeURIComponent(next)}` : ""}`;
+}
+
 export async function loginAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
+  await assertPreSessionFormSecurity(formData, loginStaleFormPath(formData));
   const email = normalizedEmail(text(formData, "email"));
   const password = text(formData, "password");
   const headerStore = await headers();
@@ -242,7 +267,7 @@ export async function updatePasswordAction(formData: FormData) {
 }
 
 export async function requestPasswordResetAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
+  await assertPreSessionFormSecurity(formData, "/password-reset/request?error=expired");
   const headerStore = await headers();
   const appUrl = getCanonicalAppUrl();
   const rateLimited = await checkRateLimit(
@@ -269,11 +294,12 @@ export async function requestPasswordResetAction(formData: FormData) {
 const PASSWORD_RESET_TOKEN_FORMAT = /^[A-Za-z0-9_-]{43}$/;
 
 export async function confirmPasswordResetAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
   const token = text(formData, "token");
   // Only a token in the issued format goes back into a redirect URL
   // (A8-02 recheck NIT-3); anything else is an unusable link.
   const tokenInUrl = PASSWORD_RESET_TOKEN_FORMAT.test(token) ? `token=${token}&` : "";
+  // "expired" on this page already means the reset link itself is unusable.
+  await assertPreSessionFormSecurity(formData, `/password-reset/confirm?${tokenInUrl}error=form_expired`);
   // A8-02 (MINOR-4): the same source limit as /api/auth/password-reset/confirm,
   // before any token lookup or password hashing (fail-closed scope).
   const rateLimited = await checkRateLimit(
@@ -330,9 +356,9 @@ export async function switchFromMfaEnrollmentGateAction(formData: FormData) {
 }
 
 export async function verifyMfaAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
-  const auth = await requireAuth({ allowUnverifiedMfa: true });
   const next = safeInternalPath(text(formData, "next", "/admin/billing/dashboard"));
+  await assertPreSessionFormSecurity(formData, `/mfa/verify?error=expired&next=${encodeURIComponent(next)}`);
+  const auth = await requireAuth({ allowUnverifiedMfa: true });
   const code = text(formData, "code");
   if (!auth.user.mfaFactor) redirect(withMfaReturnPath("/mfa/setup", next));
 

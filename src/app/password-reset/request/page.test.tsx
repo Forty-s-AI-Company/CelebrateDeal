@@ -18,6 +18,13 @@ describe("/password-reset/request", () => {
     expect(html).toContain("幾分鐘內沒收到，請查看垃圾郵件匣。");
   });
 
+  it("explains a form left open too long instead of a generic failure", async () => {
+    const html = await render({ error: "expired" });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("頁面停留太久");
+    expect(html).not.toContain("無法處理請求。");
+  });
+
   it("shows neither notice before a request is sent", async () => {
     const html = await render({});
     expect(html).not.toContain("系統已寄出密碼重設信");

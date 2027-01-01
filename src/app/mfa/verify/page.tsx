@@ -9,6 +9,7 @@ const errorMessages: Record<string, string> = {
   rate_limited: "輸入錯誤的次數太多了，請稍後再試。",
   locked: "輸入錯誤的次數太多，已暫停 1 小時。如果不是你本人操作，請盡快變更密碼。請稍後再試，或聯絡平台客服。",
   temporarily_unavailable: "驗證功能暫時無法使用，請稍後再試，或聯絡平台客服。",
+  expired: "頁面停留太久，為了安全已經失效。請輸入手機 App 上目前的驗證碼再試一次。",
 };
 
 function safeNextPath(value: string | undefined) {

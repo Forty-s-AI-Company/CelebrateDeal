@@ -479,6 +479,7 @@ import { saveBrandSettingsAction, saveBrandSettingsActionState, type BrandSettin
 import { createVendorMemberAction, deactivateVendorMemberAction, resendVendorMemberInvitationAction, revokeVendorMemberInvitationAction } from "@/app/actions/vendor-member-actions";
 import { deleteInteractionRoleAction, deleteInteractionScriptAction, duplicateInteractionScriptAction, importSystemRolesAction, unbindInteractionScriptFromLiveAction, upsertBlacklistAction, upsertInteractionRoleAction, upsertInteractionRoleActionState, upsertInteractionScriptAction } from "@/app/actions/interaction-actions";
 import { loginSourceEmailRateLimitKey } from "@/lib/auth-rate-limits";
+import { InvalidCsrfTokenError } from "@/lib/csrf-error";
 import { loginAction, requestPasswordResetAction, confirmPasswordResetAction, regenerateRecoveryCodesAction, sendPasswordResetSmokeAction, updatePasswordAction, verifyMfaAction } from "@/app/actions/auth-security-actions";
 import { upsertTemplateAction, upsertVideoAction } from "@/app/actions/webinar-resource-actions";
 import { savePartnerPageAction } from "./actions/team-funnel-partner-actions";
@@ -8017,5 +8018,145 @@ describe("FIN-07 refund reconciliation closure", () => {
     expect(committedRefundStatus).toBe("pending");
     expect(committedTransactionStatus).toBe("paid");
     expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+});
+
+describe("pre-session forms left open past the CSRF token lifetime", () => {
+  const resetToken = "synthetic-reset-reference-0123456789abcdefg";
+
+  function withNext(formData: FormData, next: string) {
+    formData.set("next", next);
+    return formData;
+  }
+
+  function resetConfirmFormData(token = resetToken) {
+    const formData = new FormData();
+    formData.set("token", token);
+    formData.set("password", "Reset.Member-2026");
+    formData.set("confirmPassword", "Reset.Member-2026");
+    return formData;
+  }
+
+  function expectNoLoginWork() {
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
+    expect(mocks.checkAccountRateLimit).not.toHaveBeenCalled();
+    expect(mocks.authenticateUser).not.toHaveBeenCalled();
+    expect(mocks.createUserSession).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  }
+
+  it("sends a stale sign-in form back to /login with a plain message code and no login work", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+    const formData = loginFormData();
+
+    await expect(loginAction(formData)).rejects.toThrow(/^redirect:\/login\?error=expired$/u);
+
+    expect(mocks.assertServerActionSecurity).toHaveBeenCalledWith(formData);
+    expectNoLoginWork();
+  });
+
+  it("keeps a sanitized next on the stale sign-in redirect", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+    await expect(loginAction(withNext(loginFormData(), "/invitations/accept?token=abc"))).rejects.toThrow(
+      /^redirect:\/login\?error=expired&next=%2Finvitations%2Faccept%3Ftoken%3Dabc$/u,
+    );
+    expectNoLoginWork();
+  });
+
+  it.each(["//evil.example", "https://evil.example/phish", "/\\evil.example", "javascript:alert(1)"])(
+    "drops the unsafe next %j from the stale sign-in redirect",
+    async (next) => {
+      mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(loginAction(withNext(loginFormData(), next))).rejects.toThrow(/^redirect:\/login\?error=expired$/u);
+      expectNoLoginWork();
+    },
+  );
+
+  it("still rejects a cross-origin sign-in with the original error and no login work", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+    await expect(loginAction(loginFormData())).rejects.toThrow(/^Invalid request origin\.$/u);
+    expect(mocks.redirect).not.toHaveBeenCalled();
+    expectNoLoginWork();
+  });
+
+  it("treats only the typed token error as stale, not any error with the same message", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new Error("Invalid CSRF token."));
+
+    await expect(loginAction(loginFormData())).rejects.toThrow(/^Invalid CSRF token\.$/u);
+    expect(mocks.redirect).not.toHaveBeenCalled();
+    expectNoLoginWork();
+  });
+
+  it("runs a sign-in with a valid token exactly as before", async () => {
+    await expect(loginAction(loginFormData())).rejects.toThrow(/^redirect:\/login\?error=1$/u);
+
+    expect(mocks.checkRateLimit).toHaveBeenCalled();
+    expect(mocks.authenticateUser).toHaveBeenCalledWith("member@example.com", "test-fixture-incorrect-password");
+  });
+
+  it("sends a stale password-reset request back to its form without scheduling mail", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+    await expect(requestPasswordResetAction(passwordResetFormData())).rejects.toThrow(
+      /^redirect:\/password-reset\/request\?error=expired$/u,
+    );
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
+    expect(mocks.schedulePasswordResetLink).not.toHaveBeenCalled();
+  });
+
+  it("sends a stale reset confirmation back with its link and a code distinct from an expired link", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+    await expect(confirmPasswordResetAction(resetConfirmFormData())).rejects.toThrow(
+      new RegExp(`^redirect:/password-reset/confirm\\?token=${resetToken}&error=form_expired$`, "u"),
+    );
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
+    expect(mocks.findPasswordResetTokenAccount).not.toHaveBeenCalled();
+    expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+  });
+
+  it("never puts a reset token outside the issued format into the stale redirect", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+    await expect(confirmPasswordResetAction(resetConfirmFormData("https://evil.example/&x=1"))).rejects.toThrow(
+      /^redirect:\/password-reset\/confirm\?error=form_expired$/u,
+    );
+  });
+
+  it("still rejects a cross-origin reset confirmation", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+    await expect(confirmPasswordResetAction(resetConfirmFormData())).rejects.toThrow(/^Invalid request origin\.$/u);
+    expect(mocks.consumePasswordResetToken).not.toHaveBeenCalled();
+  });
+
+  it("sends a stale MFA step back to /mfa/verify with its sanitized destination and no code check", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+    await expect(verifyMfaAction(mfaVerifyFormData("123456", "/orders?status=paid"))).rejects.toThrow(
+      /^redirect:\/mfa\/verify\?error=expired&next=%2Forders%3Fstatus%3Dpaid$/u,
+    );
+    expect(mocks.requireAuth).not.toHaveBeenCalled();
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
+    expect(mocks.markCurrentSessionMfaVerified).not.toHaveBeenCalled();
+  });
+
+  it("replaces an unsafe MFA destination on the stale redirect", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+    await expect(verifyMfaAction(mfaVerifyFormData("123456", "//evil.example"))).rejects.toThrow(
+      /^redirect:\/mfa\/verify\?error=expired&next=%2Fadmin%2Fbilling%2Fdashboard$/u,
+    );
+  });
+
+  it("still rejects a cross-origin MFA step", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+    await expect(verifyMfaAction(mfaVerifyFormData())).rejects.toThrow(/^Invalid request origin\.$/u);
+    expect(mocks.requireAuth).not.toHaveBeenCalled();
+    expect(mocks.markCurrentSessionMfaVerified).not.toHaveBeenCalled();
   });
 });
