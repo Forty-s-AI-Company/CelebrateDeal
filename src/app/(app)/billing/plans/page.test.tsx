@@ -1,6 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Joins the text between tags, so a sentence split by markup can be matched whole.
+function visibleText(markup: string) {
+  return markup.split(/<[^>]*>/u).join("");
+}
+
 const mocks = vi.hoisted(() => ({
   findMany: vi.fn(),
   subscriptionFindFirst: vi.fn(),
@@ -336,13 +341,13 @@ describe("/billing/plans route", () => {
     it("shows the scheduled plan next to the current one; only the owner can take it back", async () => {
       current({ startedAt: new Date("2099-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
       const owner = renderToStaticMarkup(await BillingPlansPage({}));
-      expect(owner.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
+      expect(visibleText(owner)).toContain("1 月 1 日起改成 Starter");
       expect(owner).toContain("取消更換");
       expect(mocks.subscriptionFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-current", status: "scheduled" } }));
 
       mocks.requireVendorFinance.mockResolvedValue({ vendor: { betaFeatureGrants: ["billing"], id: "vendor-current" }, member: { id: "member-accountant", role: "accountant", status: "active" } });
       const accountant = renderToStaticMarkup(await BillingPlansPage({}));
-      expect(accountant.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
+      expect(visibleText(accountant)).toContain("1 月 1 日起改成 Starter");
       expect(accountant).not.toContain("取消更換");
       expect(accountant).not.toContain('name="planId"');
     });
@@ -350,7 +355,7 @@ describe("/billing/plans route", () => {
     it("offers no way back once the month of the change has begun", async () => {
       current({ startedAt: new Date("2020-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
       const html = renderToStaticMarkup(await BillingPlansPage({}));
-      expect(html.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
+      expect(visibleText(html)).toContain("1 月 1 日起改成 Starter");
       expect(html).not.toContain("取消更換");
     });
 
