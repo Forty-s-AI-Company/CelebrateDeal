@@ -426,9 +426,12 @@ describe("the first payment the friend saw (PostgreSQL, A21-10 review MAJOR-1)",
       before: ({ referrer }) => db.platformReferralMonthlyTier.create({
         data: { ownerUserId: referrer.user.id, monthKey: thisMonth(), payingVendorCount: 10, tier: "advanced", discountBps: 800, commissionRateBps: 2_200, source: "tier", calculatedAt: new Date() },
       }),
-      change: async () => {
+      change: async ({ clickId }) => {
         const now = new Date();
-        vi.useFakeTimers({ toFake: ["Date"], now: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1, 0, 5)) });
+        const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1, 0, 5));
+        // From the 1st of a 31-day month, next month is past the click's 30 days: keep the referral valid.
+        await db.platformReferralClick.update({ where: { id: clickId }, data: { expiresAt: new Date(nextMonth.getTime() + DAY) } });
+        vi.useFakeTimers({ toFake: ["Date"], now: nextMonth });
       },
       shown: 228_200, charged: DISCOUNTED_CENTS,
     }],
