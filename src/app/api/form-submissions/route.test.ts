@@ -7,13 +7,14 @@ const db = {
   blacklist: { findFirst: vi.fn() },
   formSubmission: { create: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), updateMany: vi.fn() },
   analyticsEvent: { create: vi.fn() },
-  affiliateClick: { findFirst: vi.fn(), updateMany: vi.fn() },
+  affiliateClick: { create: vi.fn(async () => ({ id: "click-entry" })), findFirst: vi.fn(), updateMany: vi.fn() },
+  teamClickAttribution: { upsert: vi.fn() },
   affiliate: { findFirst: vi.fn() },
   partnerLiveShare: { findFirst: vi.fn() },
   partnerFunnelPage: { findFirst: vi.fn() },
-  teamMembership: { findMany: vi.fn() },
+  teamMembership: { findFirst: vi.fn(async () => ({ affiliate: { id: "affiliate-b", code: "B-CODE" } })), findMany: vi.fn() },
   teamMembershipRelationship: { findMany: vi.fn() },
-  teamLeadAttribution: { upsert: vi.fn() },
+  teamLeadAttribution: { findFirst: vi.fn(), upsert: vi.fn() },
   emailDelivery: { create: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(async () => []), updateMany: vi.fn(), findFirst: vi.fn(async (): Promise<{ id: string } | null> => ({ id: "prior-verification" })) },
   // The verification enqueue runs in a transaction under a per-mailbox advisory lock (A7-02).
   $executeRaw: vi.fn(async () => 0),
@@ -217,6 +218,12 @@ describe("team lead attribution", () => {
     expect(db.teamLeadAttribution.upsert).toHaveBeenCalledWith(expect.objectContaining({
       create: expect.objectContaining({ promoterMembershipId: "member-b", contentOwnerMembershipId: "member-a", seminarOwnerMembershipId: "member-a", pageId: "page-b" }),
     }));
+    // A22-04: the registration is the browser's newest entry, recorded for the same downline.
+    expect(db.affiliateClick.create).toHaveBeenCalledWith({ data: expect.objectContaining({ vendorId: "vendor-1", liveId: "live-a", affiliateId: "affiliate-b", referralCode: "B-CODE" }) });
+    expect(db.formSubmission.updateMany).toHaveBeenCalledWith({
+      where: { id: expect.stringMatching(/^formsub_/u), affiliateClickId: null, form: { vendorId: "vendor-1" } }, data: { affiliateClickId: "click-entry" },
+    });
+    expect(response.headers.getSetCookie().join("\n")).toContain("celebratedeal_attribution=ta1.");
   });
 
   it("makes a repeated registration idempotent", async () => {

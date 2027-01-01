@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { encryptAffiliateBankAccount, type AffiliateBankScope } from "./affiliate-bank-account";
+import { PAYABLE_AFFILIATE_WHERE } from "./affiliate-outstanding-commission";
 import { encryptAffiliateTaxIdentity } from "./affiliate-tax-identity";
 import { loadRuntimeBankAccountKeyring, type BankAccountKeyring } from "./bank-account";
 import { validateAffiliateRecipientClassification } from "./affiliate-remuneration";
@@ -19,7 +20,7 @@ export async function submitAffiliatePayeeProfile(db: Database, actor: { userId:
   // Validate the claimed classification shape, without granting approval.
   validateAffiliateRecipientClassification({ recipientType: input.recipientType, nhiTreatment: input.nhiTreatment, exemptionReference: input.exemptionReference, invoiceReference: input.invoiceReference });
   return db.$transaction(async tx => {
-    const access = await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: { isActive: true }, member: { status: "active", userId: actor.userId, user: { status: "active" } } }, select: { revision: true } });
+    const access = await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: PAYABLE_AFFILIATE_WHERE, member: { status: "active", userId: actor.userId, user: { status: "active" } } }, select: { revision: true } });
     if (!access) return null;
     const keyring = injectedKeyring ?? loadRuntimeBankAccountKeyring();
     const data = { bankEncrypted: encryptAffiliateBankAccount(input.bank, scope, keyring), taxIdentityEncrypted: encryptAffiliateTaxIdentity(input.taxIdentity, scope, keyring), recipientType: input.recipientType, nhiTreatment: input.nhiTreatment, exemptionReference: input.exemptionReference ?? null, invoiceReference: input.invoiceReference ?? null, approvedRevision: null, approvedByUserId: null, approvedAt: null };
@@ -41,7 +42,7 @@ export async function approveAffiliatePayeeProfile(db: Database, actor: { userId
   return db.$transaction(async tx => {
     const manager = await tx.vendorMember.findFirst({ where: { vendorId: scope.vendorId, userId: actor.userId, status: "active", role: { in: ["owner", "admin"] }, user: { status: "active" } }, select: { id: true } });
     if (!manager) return null;
-    const affiliate = await tx.affiliate.findFirst({ where: { id: scope.affiliateId, vendorId: scope.vendorId, isActive: true }, select: { id: true } });
+    const affiliate = await tx.affiliate.findFirst({ where: { id: scope.affiliateId, vendorId: scope.vendorId, ...PAYABLE_AFFILIATE_WHERE }, select: { id: true } });
     if (!affiliate) return null;
     const approvedAt = new Date();
     const changed = await tx.affiliatePayeeProfile.updateMany({ where: { ...scope, revision: expectedRevision, approvedRevision: null }, data: { approvedRevision: expectedRevision, approvedByUserId: actor.userId, approvedAt } });

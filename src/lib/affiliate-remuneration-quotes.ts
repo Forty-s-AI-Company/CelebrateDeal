@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { calculateAffiliateRemuneration } from "./affiliate-remuneration";
+import { PAYABLE_AFFILIATE_WHERE } from "./affiliate-outstanding-commission";
 import { AffiliatePayoutMutationConflict, reconcileAffiliatePendingPayout } from "./affiliate-payout-accounting";
 import type { AffiliateBankScope } from "./affiliate-bank-account";
 import { decryptAffiliateBankAccount } from "./affiliate-bank-account";
@@ -21,11 +22,11 @@ export async function assertAffiliatePayoutFinanceActor(tx: Prisma.TransactionCl
   });
   if (!payer) throw new AffiliatePayoutMutationConflict();
 }
-/** Whether the partner may still take part now: partner, portal access, membership and account all active. */
+/** Whether the partner may still take part now: payable partner (A22-04), and portal access, membership and account all active. */
 async function hasActivePortalAccess(tx: Prisma.TransactionClient, actor: { userId: string }, scope: AffiliateBankScope) {
-  return await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: { isActive: true }, member: { userId: actor.userId, status: "active", user: { status: "active" } } }, select: { revision: true } }) !== null;
+  return await tx.affiliatePortalAccess.findFirst({ where: { ...scope, active: true, affiliate: PAYABLE_AFFILIATE_WHERE, member: { userId: actor.userId, status: "active", user: { status: "active" } } }, select: { revision: true } }) !== null;
 }
-/** New quotes, signatures and exports: an active partner and the current books. */
+/** New quotes, signatures and exports: a payable partner with active access, and the current books. */
 async function current(tx: Prisma.TransactionClient, actor: { userId: string }, scope: AffiliateBankScope, payoutId: string) {
   return await hasActivePortalAccess(tx, actor, scope) ? payableState(tx, scope, payoutId) : null;
 }
