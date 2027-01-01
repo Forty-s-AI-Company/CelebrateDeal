@@ -122,6 +122,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   dismiss_affiliate_commission_void_notice: "商家關閉已付佣金的作廢通知",
   mark_affiliate_payout_paid: "聯盟出款標記已付款",
   mark_affiliate_payout_void: "聯盟出款作廢並沖回佣金",
+  mark_course_payout_paid: "學生課程分潤標記已匯款",
+  mark_course_payout_void: "學生課程分潤作廢，還給商家",
   move_late_affiliate_commissions: "月結鎖定後才入帳的佣金併入下一期",
   close_affiliate_payout_nothing_payable: "聯盟月結無應付款項，自動結案",
   download_vendor_invoice_csv: "下載平台帳單明細",

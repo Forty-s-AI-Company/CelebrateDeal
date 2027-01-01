@@ -16,6 +16,8 @@ const dependencies = vi.hoisted(() => ({
     affiliateCommissionLedgerEntry: { aggregate: vi.fn() },
     settlementAdjustmentLedgerEntry: { aggregate: vi.fn() },
     settlement: { findUnique: vi.fn() },
+    // The month's course shares (A22-06), already grouped by recipient, role and payer.
+    $queryRaw: vi.fn(),
   },
 }));
 
@@ -96,6 +98,7 @@ beforeEach(() => {
     _sum: { amountCents: 0 },
   });
   dependencies.db.settlementAdjustmentLedgerEntry.aggregate.mockResolvedValue({ _sum: { amountCents: null } });
+  dependencies.db.$queryRaw.mockResolvedValue([]);
 });
 
 describe("monthRange", () => {
@@ -454,6 +457,7 @@ describe("FIN-01 settlement boundary coverage", () => {
   it.each([
     ["a refund", () => dependencies.db.refundRecord.aggregate.mockResolvedValueOnce({ _sum: { refundAmountCents: 1_000, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0 } }), -1_000],
     ["a carried balance", () => dependencies.db.settlementAdjustmentLedgerEntry.aggregate.mockResolvedValueOnce({ _sum: { amountCents: BigInt(-700) } }), -700],
+    ["a voided course share to give back", () => dependencies.db.$queryRaw.mockResolvedValueOnce([{ recipientRole: "promoter", payer: "platform", amountCents: BigInt(-900) }]), 900],
     ["a draft", () => dependencies.db.settlement.findUnique.mockResolvedValueOnce({ id: "settlement-1" }), 0],
   ])("settles a month without a plan that has only %s (A20-11)", async (_label, arrange, payoutableAmountCents) => {
     dependencies.db.vendorSubscription.findFirst.mockResolvedValueOnce(null);
@@ -484,6 +488,22 @@ describe("FIN-01 settlement boundary coverage", () => {
     expect(settlement.paymentServiceFeeCents).toBe(0);
     expect(settlement.payoutableAmountCents).toBe(0);
     expect(settlement.finalPayoutAmountCents).toBe(0);
+  });
+
+  it("takes only the students' course shares that the platform pays from the payout (A22-06)", async () => {
+    const shares = [
+      { recipientMembershipId: "teacher", recipientRole: "content_owner", payer: "settlement", amountCents: BigInt(9_000) },
+      { recipientMembershipId: "student-1", recipientRole: "promoter", payer: "platform", amountCents: BigInt(1_000) },
+      { recipientMembershipId: "student-2", recipientRole: "promoter", payer: "platform", amountCents: BigInt(-300) },
+      { recipientMembershipId: "student-1", recipientRole: "promoter", payer: "merchant", amountCents: BigInt(-50) },
+    ];
+    dependencies.db.$queryRaw.mockResolvedValue(shares);
+    await expect(calculateSettlement("vendor-1", "2026-07")).resolves.toMatchObject({
+      coursePromoterShareCents: 700, coursePromoterPayer: "platform", grossRevenueCents: 15_000, payoutableAmountCents: 13_950 - 700, finalPayoutAmountCents: 13_250,
+    });
+    dependencies.db.vendorSubscription.findFirst.mockResolvedValueOnce({ ...subscription, paymentMode: "byo" });
+    dependencies.db.$queryRaw.mockResolvedValue(shares.filter((share) => share.amountCents === BigInt(-300)));
+    await expect(calculateSettlement("vendor-1", "2026-07")).resolves.toMatchObject({ coursePromoterShareCents: -300, coursePromoterPayer: "merchant", payoutableAmountCents: 300 });
   });
 
   it("never invoices the transaction fee a platform payout already deducted (A21-01)", async () => {

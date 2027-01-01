@@ -10,7 +10,6 @@ import {
   commissionLedgerBalance,
 } from "@/lib/affiliate-commission-accounting";
 import { appendCourseCommissionLedgerEntry } from "@/lib/course-commission-accounting";
-import { reconcileCoursePayoutForAllocation } from "@/lib/course-payout-accounting";
 import { courseRefundDistribution } from "@/lib/course-refund-distribution";
 import {
   reconcileCommerceOrderRefundForPayment,
@@ -36,7 +35,6 @@ export type PaymentRefundAccountingDb = Pick<
   | "merchantAffiliateCalculation"
   | "courseCommissionAllocation"
   | "courseCommissionLedgerEntry"
-  | "coursePayout"
 > & CommerceOrdersTransaction;
 
 export type PaymentRefundAccountingInput = {
@@ -53,23 +51,13 @@ export type PaymentRefundAccountingInput = {
   transactionOccurredAt: Date;
   occurredAt: Date;
   /**
-   * F-039 (review M-1): the RefundRecord's settlement month. The commission
-   * reversal is settled in that same (never locked) month.
+   * F-039 (review M-1): the RefundRecord's settlement month. The affiliate and
+   * course (A22-06) reversals are settled in that same (never locked) month.
    */
   settlementMonthKey?: string | null;
 };
 
 type AffiliateRefundInput = PaymentRefundAccountingInput;
-
-function monthBounds(date: Date) {
-  const year = date.getUTCFullYear();
-  const month = date.getUTCMonth();
-  return {
-    monthKey: `${year.toString().padStart(4, "0")}-${(month + 1).toString().padStart(2, "0")}`,
-    start: new Date(Date.UTC(year, month, 1)),
-    end: new Date(Date.UTC(year, month + 1, 1)),
-  };
-}
 
 async function applyRefundToAffiliateCommission(
   db: PaymentRefundAccountingDb,
@@ -181,13 +169,8 @@ async function applyRefundToCourseAllocations(
       eventIdentity: input.eventIdentity,
       amountCents: -amountCents,
       occurredAt: input.occurredAt,
+      settlementMonthKey: input.settlementMonthKey ?? null,
     }));
-    const period = monthBounds(input.transactionOccurredAt);
-    await reconcileCoursePayoutForAllocation(db, {
-      vendorId: input.vendorId,
-      allocationId,
-      ...period,
-    });
   }
   return adjusted;
 }

@@ -7,8 +7,8 @@ import { platformCollectsSql } from "@/lib/settlement-plan";
  * only: nothing here is written back or used to pay anyone.
  *
  * The payout rows add up to the payout, as billing.ts and settlement-period.ts
- * compute it: payable = (platform collects ? sales - refunds - fees : 0) +
- * carried in, and payout = payable + applied adjustment - carried out (<= 0).
+ * compute it: payable = (platform collects ? sales - refunds - fees : 0) -
+ * students' course shares + carried in, and payout = payable + applied adjustment - carried out (<= 0).
  * The invoiced rows are billed separately and are never taken from the payout.
  */
 export type SettlementAmounts = {
@@ -20,6 +20,8 @@ export type SettlementAmounts = {
   overflowFeeCents: number;
   paymentServiceFeeCents: number;
   affiliateManagementFeeCents: number;
+  /** Students' course shares the platform pays (A22-06); negative gives back. */
+  coursePromoterShareCents: number;
   payoutableAmountCents: number;
   carriedInCents: number;
   adjustmentAmountCents: number;
@@ -37,12 +39,12 @@ function formerFee(label: string, cents: number): SettlementRow[] {
 export function settlementBreakdown(settlement: SettlementAmounts, platformCollected: boolean) {
   const {
     carriedInCents, carriedOutCents, finalPayoutAmountCents, payoutableAmountCents,
-    adjustmentAmountCents, grossRevenueCents, refundAmountCents, paymentGatewayFeeCents, transactionServiceFeeCents,
+    adjustmentAmountCents, grossRevenueCents, refundAmountCents, paymentGatewayFeeCents, transactionServiceFeeCents, coursePromoterShareCents,
   } = settlement;
   const payoutRows: SettlementRow[] = [];
   if (platformCollected) {
     // The stored fees are cut at 0; a month that got back more fees than it paid adds the rest here.
-    const returnedFeeCents = payoutableAmountCents - carriedInCents
+    const returnedFeeCents = payoutableAmountCents - carriedInCents + coursePromoterShareCents
       - (grossRevenueCents - paymentGatewayFeeCents - transactionServiceFeeCents);
     payoutRows.push(
       { label: "成交額", cents: grossRevenueCents + refundAmountCents },
@@ -52,6 +54,8 @@ export function settlementBreakdown(settlement: SettlementAmounts, platformColle
     );
     if (returnedFeeCents !== 0) payoutRows.push({ label: "退回的手續費", cents: returnedFeeCents });
   }
+  // Negative: students' shares that were refunded or voided come back to the merchant.
+  if (coursePromoterShareCents !== 0) payoutRows.push({ label: coursePromoterShareCents > 0 ? "學生分潤（平台代付）" : "退回的學生分潤", cents: 0 - coursePromoterShareCents });
   // A negative adjustment never deepens a carry, so less than the stored one can apply.
   const appliedAdjustmentCents = finalPayoutAmountCents + carriedOutCents - payoutableAmountCents;
   payoutRows.push(

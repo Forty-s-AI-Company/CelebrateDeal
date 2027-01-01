@@ -165,6 +165,14 @@
     "20261229100000_billing_plan_prices_and_emails": {
       "verdict": "compatible",
       "reason": "Adds BillingPlan.includedEmails (defaulted) and updates plan prices, quotas, fees and the copied vendor limits; the automatic detection does not flag it, registered after review. Older code reads prices and quotas from the rows and never reads the column. Rollback side effect: a program rollback keeps the new prices and quotas."
+    },
+    "20261229110000_course_promoter_settlement": {
+      "verdict": "incompatible",
+      "reason": "Incompatible once any course sale exists: older code books course refunds and voids without settlementMonthKey, rewrites locked CoursePayout rows and withholds no student share, so the platform keeps the students' part. Check CourseCommissionAllocation count before rolling back; afterwards run the read-only checks in PRISMA_INVARIANTS.md (A22-06 rollback)."
+    },
+    "20261229110100_course_promoter_settlement_validate": {
+      "verdict": "compatible",
+      "reason": "Only VALIDATE CONSTRAINT for the six CHECKs of 20261229110000; no schema meaning or data changes."
     }
   }
 }

@@ -7,6 +7,7 @@ F-055（B03-22、B04-14）新增共用的 `src/lib/serializable-retry.ts`：`wit
 - `src/lib/inventory-reservations.ts`：庫存保留與結帳失敗釋放用 `CHECKOUT_RESERVATION_RETRY`（12 次、25–1000 ms；B-2 前是 5 次、25–400 ms，理由見文末〈B-2 修正後〉）；過期清理每列用 `EXPIRY_CLEANUP_RETRY`（5 次、25–400 ms），整趟 60 s 後不再開始新的一列。
 - `src/lib/payment-webhooks.ts`：`processPaymentWebhook` 對 P2034／P2002 重跑整個 webhook 處理，3 次、50–500 ms。
 - `src/app/actions.ts`：`recordAffiliatePayoutOutcomeAction`（商家標記聯盟出款）用 `runSerializable`，P2034／40001／40P01／P2002／P2025 重試 3 次、預設 20–400 ms，用完回 `?error=conflict`；交易內沒有外部副作用（稽核 IP／UA 在交易外先讀，A20-04）。
+- `src/app/actions/course-payout-actions.ts`：`recordCoursePayoutOutcomeAction`（A22-06，平台財務記錄學生課程分潤已匯款或作廢）用 `runSerializable`，P2034／40001／40P01 重試 3 次、預設 20–400 ms，用完回 `?error=conflict`；交易內只有資料庫讀寫，重跑時相同的結果視為已記錄。
 - `src/lib/payout-reissue.ts`：`cancelFailedPayoutItem`（A21-04，平台財務取消銀行退回的出款）用 `runSerializable`，P2034／40001／40P01 重試 3 次、預設 20–400 ms，用完回 `conflict`（頁面 `?error=cancel_conflict`）；交易內只有資料庫讀寫，沒有其他外部副作用。
 - `src/lib/live-notification-delivery.ts`：`processLegacyReminderCutovers`（legacy cutover）改用 `runSerializable`，P2034／40001／40P01 重試 3 次，用完回 `conflict`（B-3 審查 m-1）。
 - `src/app/actions/webinar-resource-actions.ts`：`upsertTemplateAction` 的範本儲存交易由 Serializable 改為 READ COMMITTED（B-3 審查 M-1，見〈B-3 修正〉）。
@@ -29,7 +30,6 @@ F-055（B03-22、B04-14）新增共用的 `src/lib/serializable-retry.ts`：`wit
 - `src/app/actions/buyer-support-actions.ts:139`
 - `src/app/actions/commerce-order-actions.ts:43`
 - `src/app/actions/consultation-actions.ts:530`
-- `src/app/actions/course-payout-actions.ts:108`
 - `src/app/actions/interaction-actions.ts:219`
 - `src/app/actions/interaction-actions.ts:312`
 - `src/app/actions/interaction-actions.ts:364`

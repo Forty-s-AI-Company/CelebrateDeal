@@ -130,6 +130,7 @@ const ROUTE_FEATURES: ReadonlyArray<{ prefixes: readonly string[]; feature: Gate
   { prefixes: ["/affiliates", "/team-performance", "/settings/commissions"], feature: "affiliate_program" },
   { prefixes: ["/consultations"], feature: "consultation_booking" },
   { prefixes: ["/messages/sequences"], feature: "email_sequences" },
+  { prefixes: ["/course-earnings"], feature: "courses" },
 ];
 
 export function requiredFeatureForPath(pathname: string | null | undefined): GatedFeature | null {
