@@ -303,6 +303,7 @@ GROUP BY 1, 2 HAVING count(*) > 1;
   3. O-26 Turnstile 正式金鑰已設定並實測；`REGISTRATION_MODE` 仍未設定。
   4. 邀請制：第一個邀請發出前確認跑的是含 #485 的版本（OWNER-ACTIONS O-25）。
   5. GO-NO-GO 的簽收表由 owner 簽 Go。
+  6. **政策版本與生效日＝公開當天**（owner 2026-12-29）：上線當天開 PR，把 `src/lib/policy-publication.ts` 的 `version`、`effectiveDate`、`effectiveDateLabel` 改成當天（同步改寫死日期的測試；封測協議不動），合併後以 `Production deploy`（`alias_mode=skip`）重新部署，並重做 S10 的 smoke。之後各步驟提到的「S8 的部署」改以這個最新部署為準。公開前開 `/policies/privacy` 確認顯示當天日期。若公開日順延，日期要再改一次。
 - **做什麼**：把正式網域（目前記錄的 `celebratedeal.carry-digital-nomad.in.net`；若改用其他正式網域，同步更新 `NEXT_PUBLIC_APP_URL`，它決定信件連結與 PayUni 的 `ReturnURL`／`NotifyURL`，以及 `scripts/production-deploy.mjs` 的 `PRODUCTION_ALIAS_HOST`）指向 **S8 的 Production 部署**。這一步（第一次公開）由 owner 在 Vercel 手動做，workflow 不做：`Production deploy` 的 `switch` 與 `Production rollback` 都要求正式網址已經存在。
 - **注意**：S7、S8 都是「不自動指派網域」建立的部署，在 Promote 之前不會成為專案的「目前 Production 部署」（Current）；Current 很可能**仍是 07-24 的舊部署**。如果從專案的 Domains 頁面新增網域、讓 Vercel 自動指派，網域會掛到 Current，也就是 07-24 的舊 build，直接違反第 0 節不變條件 1。所以照下面的順序：
   1. 在 Vercel → `celebrate-deal` → Deployments 找到 **S8 的部署**（ID 對照 S8 的 Summary），按 **Promote to Production**；或在**該部署**的 Domains 頁面直接指派正式網域。不要從專案 Domains 頁面新增後讓 Vercel 自動指派。

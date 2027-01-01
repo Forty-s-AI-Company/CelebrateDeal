@@ -84,6 +84,9 @@ describe("public policy and operations entrypoints", () => {
     expect(privacy).toContain("SMS、WhatsApp、產品分析（PostHog）、錯誤監控（Sentry）");
     expect(privacy).toContain("Meta Conversions API");
     expect(privacy).toContain("雜湊後的 Email、事件識別碼、瀏覽器資訊、來源頁面與訂單金額");
+    // A22-05: matches what the Turnstile check really sends (src/lib/turnstile.ts, registration-human-check.ts).
+    expect(privacy).toContain("公開報名表使用 Cloudflare Turnstile 檢查填寫者是不是真人");
+    expect(privacy).toContain("IP 位址與瀏覽器資訊會傳給 Cloudflare");
     expect(privacy).toContain("美國、日本或其他服務商營運地區");
     expect(privacy).toContain("目前沒有依時間自動刪除的機制");
     expect(privacy).toContain("第一方 Cookie 用於維持登入、結帳與觀看狀態");
@@ -125,8 +128,8 @@ describe("public policy and operations entrypoints", () => {
     expect(resolvePolicyStatus("2026-11-01", new Date("2026-10-31T15:59:59Z"))).toBe("scheduled");
     expect(resolvePolicyStatus("2026-11-01", new Date("2026-10-31T16:00:00Z"))).toBe("published");
     expect(resolvePolicyStatus("2026-11-01", new Date("2027-01-01T00:00:00Z"))).toBe("published");
-    expect(resolved("privacy", new Date("2026-12-24T00:00:00+08:00")).publication.status).toBe("published");
-    expect(resolved("privacy", new Date("2026-12-23T23:59:59+08:00")).publication.status).toBe("scheduled");
+    expect(resolved("privacy", new Date("2026-12-29T00:00:00+08:00")).publication.status).toBe("published");
+    expect(resolved("privacy", new Date("2026-12-28T23:59:59+08:00")).publication.status).toBe("scheduled");
     expect(resolved("privacy").publication.status).toBe("scheduled");
   });
 });

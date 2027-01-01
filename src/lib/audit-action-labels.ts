@@ -115,6 +115,7 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   vendor_payout_account_step_up_failed: "儲存收款帳戶時驗證失敗",
   approve_affiliate_payee_profile: "核准推廣夥伴收款資料",
   void_affiliate_commission: "作廢佣金",
+  dismiss_affiliate_commission_void_notice: "商家關閉已付佣金的作廢通知",
   mark_affiliate_payout_paid: "聯盟出款標記已付款",
   mark_affiliate_payout_void: "聯盟出款作廢並沖回佣金",
   move_late_affiliate_commissions: "月結鎖定後才入帳的佣金併入下一期",
