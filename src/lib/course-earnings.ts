@@ -58,10 +58,21 @@ export type CourseEarnings = {
   };
   minimumPayoutCents: number;
   /**
-   * Team memberships that still have locked, unpaid months. The minimum applies to each of them on its own
-   * (readPromoterBalances), so with two a member can see money payable and money accumulating at once.
+   * What `totals.accumulatingCents` is made of. The minimum applies to each team membership on its own
+   * (readPromoterBalances), so one total cannot say what waits and what is owed back. Read-only, for the hint.
    */
-  unpaidTeamCount: number;
+  accumulation: {
+    /** Team memberships with locked, unpaid months, whatever their state. With two a member can see money payable and money accumulating at once. */
+    unpaidTeamCount: number;
+    /** Teams below the minimum with a positive balance. */
+    waitingTeamCount: number;
+    /** Their balances added up (>= 0). */
+    waitingCents: number;
+    /** What teams with a negative balance take back from their later shares (>= 0). `accumulatingCents` = `waitingCents` - this. */
+    owedBackCents: number;
+    /** A waiting team has reached the minimum but refunds that are not locked yet take it below. */
+    heldByRefund: boolean;
+  };
   items: CourseEarningItem[];
   page: number;
   pageSize: number;
@@ -106,7 +117,17 @@ export async function readCourseEarnings(
   const sum = (values: Iterable<number>) => [...values].reduce((total, value) => total + value, 0);
   const pendingConfirmationCents = sum(open.map((share) => share.amountCents)) + sum(credits.values());
   const payableCents = sum(balances.filter((balance) => balance.state === "payable").map((balance) => balance.unpaidCents));
-  const accumulatingCents = sum(balances.filter((balance) => balance.state === "accumulating").map((balance) => balance.unpaidCents));
+  const accumulatingBalances = balances.filter((balance) => balance.state === "accumulating");
+  const accumulatingCents = sum(accumulatingBalances.map((balance) => balance.unpaidCents));
+  const waiting = accumulatingBalances.filter((balance) => balance.unpaidCents > 0);
+  const accumulation = {
+    unpaidTeamCount: balances.length,
+    waitingTeamCount: waiting.length,
+    waitingCents: sum(waiting.map((balance) => balance.unpaidCents)),
+    owedBackCents: 0 - sum(accumulatingBalances.filter((balance) => balance.unpaidCents < 0).map((balance) => balance.unpaidCents)),
+    // Accumulating at or above the minimum means its known deductions took it below (readPromoterBalances).
+    heldByRefund: waiting.some((balance) => balance.unpaidCents >= COURSE_PROMOTER_MIN_PAYOUT_CENTS),
+  };
   const disputeHeldCents = sum(balances.filter((balance) => balance.state === "dispute_open").map((balance) => balance.unpaidCents));
   const paidByMerchantCents = sum(payouts.filter((payout) => payout.payer === "merchant").map((payout) => payout.finalAmountCents));
   const paidCents = sum(payouts.filter((payout) => payout.status === "paid").map((payout) => payout.finalAmountCents));
@@ -139,7 +160,7 @@ export async function readCourseEarnings(
       lifetimeCents: pendingConfirmationCents + payableCents + accumulatingCents + disputeHeldCents + paidByMerchantCents + paidCents,
     },
     minimumPayoutCents: COURSE_PROMOTER_MIN_PAYOUT_CENTS,
-    unpaidTeamCount: balances.length,
+    accumulation,
     items: allocations.map((allocation) => {
       const month = accrualMonthOf(allocation);
       return {

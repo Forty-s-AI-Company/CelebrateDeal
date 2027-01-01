@@ -7,6 +7,8 @@ import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDate } from "@/lib/format";
 
+import { SettlementsLink } from "./settlements-link";
+
 function statusTone(status: string) {
   if (status === "paid") return "green" as const;
   if (status === "void") return "orange" as const;
@@ -31,6 +33,13 @@ export default async function MerchantCoursePayoutsPage() {
     db.coursePayout.aggregate({ where: { vendorId: vendor.id, recipientRole: "promoter", payer: "platform", status: "pending" }, _sum: { finalAmountCents: true } }),
     db.coursePayout.aggregate({ where: { vendorId: vendor.id, recipientRole: "promoter", payer: "merchant" }, _sum: { finalAmountCents: true } }),
   ]);
+  // A23 review MINOR-1: only a month the platform collected has a payout that takes fees and students' shares.
+  // The lock fixes the month's mode on its settlement (`coursePromoterPayer`); merchant-collected months have no payout.
+  const teacherMonths = [...new Set(payouts.filter((payout) => payout.payer === "settlement").map((payout) => payout.monthKey))];
+  const platformCollected = teacherMonths.length === 0 ? [] : await db.settlement.findMany({
+    where: { vendorId: vendor.id, monthKey: { in: teacherMonths }, coursePromoterPayer: "platform" },
+    select: { monthKey: true },
+  });
 
   return (
     <>
@@ -48,10 +57,12 @@ export default async function MerchantCoursePayoutsPage() {
         <EmptyState title="尚無課程分潤月結" description="含有課程分潤的課程交易完成月結後，商家財務可在這裡檢視對帳資料。" />
       ) : (
         <>
-          <p className="mb-4 text-sm text-slate-600">
-            講師分潤還沒扣金流手續費；商家實際收到的撥款是銷售額扣掉金流手續費和學生分潤，請看
-            <Link href="/billing/settlements" className="mx-1 font-semibold text-primary hover:underline">月結</Link>。
-          </p>
+          {platformCollected.length > 0 ? (
+            <p className="mb-4 text-sm text-slate-600">
+              平台代收款的月份，講師分潤還沒扣金流手續費；商家實際收到的撥款是銷售額扣掉金流手續費和學生分潤，請看
+              <SettlementsLink vendor={vendor}>月結</SettlementsLink>。
+            </p>
+          ) : null}
           <Card className="overflow-hidden p-0">
             {/* Below lg every row is a card; from lg the table has no minimum width, so the ledger link never needs sideways scrolling. */}
             <table className="block w-full text-sm lg:table">
@@ -82,8 +93,9 @@ export default async function MerchantCoursePayoutsPage() {
                       <MobileLabel>銷售總額</MobileLabel>
                       {payout.grossSalesAmountCents == null ? "未知" : formatCurrency(payout.grossSalesAmountCents)}
                     </td>
-                    <td className="order-2 whitespace-nowrap text-right font-bold tabular-nums text-slate-950 lg:px-4 lg:py-4 lg:text-left">{formatCurrency(payout.finalAmountCents)}</td>
+                    <td className="order-2 whitespace-nowrap text-right font-bold tabular-nums text-slate-950 lg:px-4 lg:py-4 lg:text-left"><ScreenReaderLabel>分潤金額</ScreenReaderLabel>{formatCurrency(payout.finalAmountCents)}</td>
                     <td className="order-4 min-w-0 text-right lg:px-4 lg:py-4 lg:text-left">
+                      <ScreenReaderLabel>狀態</ScreenReaderLabel>
                       {payout.payer === "platform" ? (
                         <>
                           <Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge>
@@ -101,6 +113,7 @@ export default async function MerchantCoursePayoutsPage() {
                         className="font-semibold text-primary hover:underline max-lg:after:absolute max-lg:after:inset-0 max-lg:after:content-[''] max-lg:focus-visible:after:outline-2 max-lg:focus-visible:after:-outline-offset-2 max-lg:focus-visible:after:outline-primary"
                       >
                         查看帳目
+                        <span className="sr-only">：{payout.monthKey} {payout.recipient.vendorMember.user.name}</span>
                       </Link>
                     </td>
                   </tr>
@@ -112,6 +125,11 @@ export default async function MerchantCoursePayoutsPage() {
       )}
     </>
   );
+}
+
+/** A phone card has no column headers, so a screen reader gets the name of the value; the table has its own header. */
+function ScreenReaderLabel({ children }: { children: string }) {
+  return <span className="sr-only lg:hidden">{children}：</span>;
 }
 
 function MobileLabel({ children }: { children: string }) {

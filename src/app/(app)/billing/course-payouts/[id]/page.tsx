@@ -10,6 +10,8 @@ import { courseLedgerMonthWhere, readCourseSharesOfMonth } from "@/lib/course-sh
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 
+import { SettlementsLink } from "../settlements-link";
+
 function statusTone(status: string) {
   if (status === "paid") return "green" as const;
   if (status === "void") return "orange" as const;
@@ -90,6 +92,11 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
     .filter((share) => payout.payer === null || (share.recipientRole === payout.recipientRole && share.payer === payout.payer))
     .reduce((sum, share) => sum + share.amountCents, 0);
   const reconciled = period !== null && ledgerBalance === payout.commissionAmountCents;
+  // A23 review MINOR-1: whether the platform collected this month, as its lock recorded it. A month the merchant
+  // collected itself has no payout to take fees and students' shares from. NULL (older rows) explains nothing.
+  const monthMode = payout.payer === "settlement"
+    ? (await db.settlement.findFirst({ where: { vendorId: vendor.id, monthKey: payout.monthKey }, select: { coursePromoterPayer: true } }))?.coursePromoterPayer ?? null
+    : null;
 
   return (
     <>
@@ -106,11 +113,13 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
           <div>
             <h2 className="font-semibold text-slate-950">{coursePayoutPayerLabel(payout.payer)}</h2>
             <p className="mt-1 break-words text-sm text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? ""}{payout.paidAt ? ` · ${formatDateTime(payout.paidAt)}` : ""}</p>
-            {payout.payer === "settlement" ? (
+            {monthMode === "platform" ? (
               <p className="mt-1 text-sm text-slate-600">
                 這是講師分到的金額，還沒扣金流手續費。商家實際收到的撥款是整月銷售額扣掉金流手續費和學生分潤，請看
-                <Link href={`/billing/settlements#settlement-${encodeURIComponent(payout.monthKey)}`} className="mx-1 font-semibold text-primary hover:underline">{payout.monthKey} 月結</Link>。
+                <SettlementsLink vendor={vendor} href={`/billing/settlements#settlement-${encodeURIComponent(payout.monthKey)}`}>{`${payout.monthKey} 月結`}</SettlementsLink>。
               </p>
+            ) : monthMode === "merchant" ? (
+              <p className="mt-1 text-sm text-slate-600">這個月由商家自己收款，平台沒有撥款，也不會從撥款扣學生分潤。</p>
             ) : null}
           </div>
           {payout.payer === "platform" ? <Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge> : null}

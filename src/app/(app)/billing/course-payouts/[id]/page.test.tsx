@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   readCourseSharesOfMonth: vi.fn(),
   ledgerGroupBy: vi.fn(),
   ledgerFindMany: vi.fn(),
+  settlementFindFirst: vi.fn(),
   notFound: vi.fn(() => { throw new Error("not-found"); }),
 }));
 
@@ -19,6 +20,7 @@ vi.mock("@/lib/db", () => ({ getDb: () => ({
   coursePayout: { findFirst: mocks.payoutFindFirst },
   courseCommissionAllocation: { findMany: mocks.allocationFindMany },
   courseCommissionLedgerEntry: { groupBy: mocks.ledgerGroupBy, findMany: mocks.ledgerFindMany },
+  settlement: { findFirst: mocks.settlementFindFirst },
 }) }));
 vi.mock("next/navigation", () => ({ notFound: mocks.notFound }));
 
@@ -44,7 +46,7 @@ const allocations = [{
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.requireVendorFinance.mockResolvedValue({ vendor: { id: "vendor-current" } });
+  mocks.requireVendorFinance.mockResolvedValue({ vendor: { id: "vendor-current", betaFeatureGrants: ["billing"] } });
   mocks.payoutFindFirst.mockResolvedValue(payout);
   mocks.allocationFindMany.mockResolvedValue(allocations);
   mocks.readCourseSharesOfMonth.mockResolvedValue([
@@ -53,6 +55,7 @@ beforeEach(() => {
   ]);
   mocks.ledgerGroupBy.mockResolvedValue([{ courseCommissionAllocationId: "allocation-current", _sum: { amountCents: 400 } }]);
   mocks.ledgerFindMany.mockResolvedValue(allocations[0]?.ledgerEntries ?? []);
+  mocks.settlementFindFirst.mockResolvedValue({ coursePromoterPayer: "platform" });
 });
 
 describe("/billing/course-payouts/[id]", () => {
@@ -105,24 +108,54 @@ describe("/billing/course-payouts/[id]", () => {
     // A student's row is paid by the platform; the note about the merchant payout is for the teacher's row.
     expect(html).not.toContain("還沒扣金流手續費");
     expect(html).not.toContain("/billing/settlements");
+    expect(mocks.settlementFindFirst).not.toHaveBeenCalled();
   });
 
-  it("tells the merchant that a teacher's share is before the payment fee and links to the month's settlement (A23)", async () => {
-    mocks.payoutFindFirst.mockResolvedValue({
+  describe("the teacher's share against the merchant payout (A23)", () => {
+    const teacherRow = {
       ...payout, recipientRole: "content_owner", payer: "settlement", status: "pending", outcomeReference: null, paidAt: null,
       commissionAmountCents: 9_000, finalAmountCents: 9_000,
+    };
+    const renderTeacher = async () => {
+      mocks.payoutFindFirst.mockResolvedValue(teacherRow);
+      mocks.allocationFindMany.mockResolvedValue([]);
+      return renderToStaticMarkup(await MerchantCoursePayoutDetailPage({ params: Promise.resolve({ id: "payout-current" }) }));
+    };
+
+    it("says it is before the payment fee and links to the month's settlement when the platform collected the month", async () => {
+      const html = await renderTeacher();
+      expect(mocks.settlementFindFirst).toHaveBeenCalledExactlyOnceWith({ where: { vendorId: "vendor-current", monthKey: "2026-07" }, select: { coursePromoterPayer: true } });
+      expect(html).toContain("隨商家月結撥款");
+      expect(html).toContain("這是講師分到的金額，還沒扣金流手續費。商家實際收到的撥款是整月銷售額扣掉金流手續費和學生分潤");
+      expect(html).toContain('href="/billing/settlements#settlement-2026-07"');
+      expect(html).toContain("2026-07 月結");
+      // The amounts stay what the payout row says.
+      expect(html).toContain("NT$90");
+      expect(html).toContain("金額一致");
     });
-    mocks.allocationFindMany.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await MerchantCoursePayoutDetailPage({ params: Promise.resolve({ id: "payout-current" }) }));
+    it("says there is no platform payout in a month the merchant collected itself (review MINOR-1)", async () => {
+      mocks.settlementFindFirst.mockResolvedValue({ coursePromoterPayer: "merchant" });
+      const html = await renderTeacher();
+      expect(html).toContain("這個月由商家自己收款，平台沒有撥款，也不會從撥款扣學生分潤。");
+      expect(html).not.toContain("還沒扣金流手續費");
+      expect(html).not.toContain("/billing/settlements");
+    });
 
-    expect(html).toContain("隨商家月結撥款");
-    expect(html).toContain("這是講師分到的金額，還沒扣金流手續費。商家實際收到的撥款是整月銷售額扣掉金流手續費和學生分潤");
-    expect(html).toContain('href="/billing/settlements#settlement-2026-07"');
-    expect(html).toContain("2026-07 月結");
-    // The amounts stay what the payout row says.
-    expect(html).toContain("NT$90");
-    expect(html).toContain("金額一致");
+    it("explains nothing for a month whose mode was not recorded", async () => {
+      mocks.settlementFindFirst.mockResolvedValue({ coursePromoterPayer: null });
+      const html = await renderTeacher();
+      expect(html).not.toContain("還沒扣金流手續費");
+      expect(html).not.toContain("商家自己收款");
+    });
+
+    it("keeps the month's name but no link while the billing module is off (review NIT-3)", async () => {
+      mocks.requireVendorFinance.mockResolvedValue({ vendor: { id: "vendor-current", betaFeatureGrants: [] } });
+      const html = await renderTeacher();
+      expect(html).toContain("還沒扣金流手續費");
+      expect(html).toContain("2026-07 月結");
+      expect(html).not.toContain("/billing/settlements");
+    });
   });
 
   it("does not query allocations for an invalid payout month", async () => {

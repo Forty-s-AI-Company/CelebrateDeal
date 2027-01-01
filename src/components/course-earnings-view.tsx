@@ -50,21 +50,26 @@ function Detail({ label, children }: { label: string; children: React.ReactNode 
 }
 
 export function CourseEarningsView({ earnings, basePath }: { earnings: CourseEarnings; basePath: string }) {
-  const { totals, items, page, pageCount, minimumPayoutCents, unpaidTeamCount } = earnings;
-  const { accumulatingCents: accumulating, disputeHeldCents: held } = totals;
+  const { totals, items, page, pageCount, minimumPayoutCents, accumulation } = earnings;
+  const { disputeHeldCents: held } = totals;
   const offsetHint = (cents: number) => `之後的分潤會先扣回 ${money(-cents)}`;
-  // The minimum applies to each team on its own, so with two teams this total is not what is compared with it.
-  // With one, at or above the minimum it still accumulates when a refund that is not confirmed yet takes it below.
-  const accumulatingHint = accumulating === 0 ? undefined : accumulating < 0 ? offsetHint(accumulating)
-    : unpaidTeamCount > 1 ? `每個團隊分開累積，各滿 ${money(minimumPayoutCents)} 匯款`
-    : `${accumulating < minimumPayoutCents ? "" : "扣掉退款後"}滿 ${money(minimumPayoutCents)} 匯款`;
+  // The minimum applies to each team on its own, so the hint is built from the server's per-team breakdown,
+  // never from the total: what waits, and what teams with a negative balance take back (A23 review MINOR-2/3).
+  const minimum = money(minimumPayoutCents);
+  const refundNote = accumulation.heldByRefund ? "扣掉退款後" : "";
+  const accumulatingHint = [
+    accumulation.waitingCents > 0
+      ? accumulation.unpaidTeamCount > 1 ? `每個團隊分開累積，${refundNote}各滿 ${minimum} 匯款` : `${refundNote}滿 ${minimum} 匯款`
+      : null,
+    accumulation.owedBackCents > 0 ? offsetHint(-accumulation.owedBackCents) : null,
+  ].filter(Boolean).join("；") || undefined;
   return (
     <>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Total label="總累積" cents={totals.lifetimeCents} />
         <Total label="待確認" cents={totals.pendingConfirmationCents} />
         <Total label="可匯款" cents={totals.payableCents} />
-        <Total label="累積中" cents={accumulating} hint={accumulatingHint} />
+        <Total label="累積中" cents={totals.accumulatingCents} hint={accumulatingHint} />
         {held !== 0 ? <Total label="等待爭議結果" cents={held} hint={held < 0 ? offsetHint(held) : undefined} /> : null}
         <Total label="已匯款" cents={totals.paidCents} />
         {totals.paidByMerchantCents !== 0 ? <Total label="由商家付款" cents={totals.paidByMerchantCents} /> : null}
