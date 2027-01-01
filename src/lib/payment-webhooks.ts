@@ -75,6 +75,8 @@ import {
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
+import { alertDuePlanResult, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
+import { utcMonthKey } from "@/lib/settlement-month-scope";
 import { refundSettlementMonthKey, settlementMonthOfBookedPayment } from "@/lib/settlement-period";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
 import { PaymentProviderNotAllowedError, paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
@@ -778,7 +780,9 @@ async function accruePlatformReferralRenewalFromTrustedTransaction(
 /**
  * A21-10: commission for a referred vendor's later plan purchase. Only a
  * server-created plan checkout whose subscription this payment has just
- * activated for this vendor qualifies.
+ * activated for this vendor qualifies; the plan's start is the month that was
+ * paid for. A payment that only scheduled its plan for next month earns when
+ * the plan starts (A22-03, scheduled-plan-change.ts).
  */
 async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   db: Parameters<typeof accruePlatformReferralPlanChangeCommission>[0],
@@ -786,7 +790,7 @@ async function accruePlatformReferralPlanChangeFromTrustedTransaction(
     vendorId: string;
     transaction: PaymentTransaction;
     trustedMetadata: unknown;
-    activatedSubscription: { id: string; vendorId: string; status: string } | null;
+    activatedSubscription: { id: string; vendorId: string; status: string; startedAt: Date } | null;
     providerName: string;
     eventIdentity: string;
     occurredAt: Date;
@@ -799,6 +803,7 @@ async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   if (billingPurposeFromMetadata(input.trustedMetadata) !== "platform_subscription_checkout") return null;
   if (!subscription || subscription.vendorId !== input.vendorId || subscription.status !== "active") return null;
   return accruePlatformReferralPlanChangeCommission(db, {
+    serviceMonthKey: utcMonthKey(subscription.startedAt),
     vendorId: input.vendorId,
     subscriptionId: subscription.id,
     paymentTransactionId: transaction.id,
@@ -1349,6 +1354,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   let oversoldNewlyRecorded: OversoldRecording | null = null;
   // A21-02: the platform finance work items this attempt recorded for the first time.
   let workItems: (PlatformPaymentWorkItemRecording | null)[] = [];
+  // A22-03: a cheaper plan this event started, cancelled or found off sale.
+  let planSchedule: PlanScheduleAlert | null = null;
   // F-4: this event belongs to a second trade, so nothing about the payment changed.
   let secondTrade = false;
   // Set inside the transaction and read only after it committed, like the values above.
@@ -1537,7 +1544,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     };
     // A21-02: a collection that its plan or invoice cannot use becomes a
     // platform finance work item instead of rolling the payment back.
-    const { subscription: platformSubscription, workItem: planWorkItem } = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, platformPaymentEvent));
+    const { subscription: platformSubscription, workItem: planWorkItem, planSchedule: planScheduleOutcome } = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, platformPaymentEvent));
+    planSchedule = planScheduleOutcome ?? null;
     const { invoice: invoicePayment, workItem: invoiceWorkItem } = await withPaymentWebhookStage("INVOICE", () => reconcileInvoicePayment(tx, platformPaymentEvent));
     workItems = [planWorkItem, invoiceWorkItem];
 
@@ -1684,6 +1692,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   if (oversoldNewlyRecorded) alertOversoldPayment(payload.provider, oversoldNewlyRecorded);
   alertPlatformPaymentWorkItems(workItems);
   if (disputeWithoutCommission) alertDisputeWithoutCommission(payload, transaction.id, event?.id);
+  if (planSchedule) alertDuePlanResult(planSchedule);
 
   try {
     // Fiscal issuance is deliberately outside the payment transaction. An

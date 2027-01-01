@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  applyDuePlanChangeForVendor: vi.fn(),
   calculateSettlement: vi.fn(),
   invoicePaymentDeadline: vi.fn(),
   invoiceNumber: vi.fn(),
@@ -49,6 +50,8 @@ vi.mock("@/lib/billing", () => ({
   UnclassifiedPaymentPurposeError: mocks.UnclassifiedPaymentPurposeError,
 }));
 
+// A22-03: covered on PostgreSQL in scheduled-plan-change.db.test.ts.
+vi.mock("@/lib/scheduled-plan-change", () => ({ applyDuePlanChangeForVendor: mocks.applyDuePlanChangeForVendor }));
 vi.mock("@/lib/plan-fee-month", () => ({ billingOpenForMonth: mocks.billingOpenForMonth }));
 
 vi.mock("@/lib/db", () => ({

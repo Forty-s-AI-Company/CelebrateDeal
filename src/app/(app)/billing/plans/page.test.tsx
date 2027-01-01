@@ -299,16 +299,66 @@ describe("/billing/plans route", () => {
   });
 
   it("marks the active subscription and does not render another purchase action", async () => {
-    mocks.subscriptionFindFirst.mockResolvedValue({
-      id: "subscription-current",
-      planId: "plan-active",
-      plan: plans[0],
-    });
+    mocks.subscriptionFindFirst.mockImplementation(async (query) => (query.where?.status === "active"
+      ? { id: "subscription-current", planId: "plan-active", plan: plans[0] }
+      : null));
 
     const html = renderToStaticMarkup(await BillingPlansPage({}));
 
     expect(html).toContain("目前方案");
     expect(html).not.toContain("變更方案");
+    expect(html).not.toContain("取消更換");
+  });
+
+  describe("a cheaper plan from next month (A22-03)", () => {
+    const team = { ...plans[0]!, id: "plan-team", code: "TEAM", name: "Team / Pro", monthlyPriceCents: 1_280_000 };
+    const checkoutForm = (planId: string) => `action="/api/billing/plans/select" method="post"><input type="hidden" name="_csrf" value="csrf-test-token"/><input type="hidden" name="planId" value="${planId}"/>`;
+    const current = (scheduled: object | null, plan: object = team) => mocks.subscriptionFindFirst.mockImplementation(async (query) => {
+      if (query.where?.status === "scheduled") return scheduled;
+      return query.where?.status === "active" ? { id: "subscription-current", planId: "plan-team", plan } : null;
+    });
+    beforeEach(() => { mocks.findMany.mockResolvedValue([plans[0], team, { ...team, id: "plan-business", name: "Business", monthlyPriceCents: 2_000_000 }]); });
+
+    it("offers no payment for the cheaper plan, and the normal checkout for a dearer one", async () => {
+      current(null);
+      const html = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(html).not.toContain(checkoutForm("plan-active"));
+      expect(html).toContain('name="planId" value="plan-active"/><input type="hidden" name="shownMonthlyPriceCents" value="9900"/><input type="hidden" name="shownStartsAt"');
+      expect(html).toContain(checkoutForm("plan-business"));
+      expect(html).not.toContain("取消更換");
+    });
+
+    it("keeps the normal checkout while the current plan costs nothing", async () => {
+      current(null, { ...team, monthlyPriceCents: 0 });
+      expect(renderToStaticMarkup(await BillingPlansPage({}))).toContain(checkoutForm("plan-active"));
+    });
+
+    it("shows the scheduled plan next to the current one; only the owner can take it back", async () => {
+      current({ startedAt: new Date("2099-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
+      const owner = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(owner.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
+      expect(owner).toContain("取消更換");
+      expect(mocks.subscriptionFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-current", status: "scheduled" } }));
+
+      mocks.requireVendorFinance.mockResolvedValue({ vendor: { betaFeatureGrants: ["billing"], id: "vendor-current" }, member: { id: "member-accountant", role: "accountant", status: "active" } });
+      const accountant = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(accountant.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
+      expect(accountant).not.toContain("取消更換");
+      expect(accountant).not.toContain('name="planId"');
+    });
+
+    it("offers no way back once the month of the change has begun", async () => {
+      current({ startedAt: new Date("2020-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
+      const html = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(html.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
+      expect(html).not.toContain("取消更換");
+    });
+
+    it("says that the change already started when 取消更換 came too late", async () => {
+      current(null);
+      const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ status: "plan_started" }) }));
+      expect(html).toContain("方案已經更換，來不及取消。");
+    });
   });
 
   it("allows non-owners to view prices but not change the subscription", async () => {

@@ -1662,3 +1662,23 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算；改價前已開、還沒付款的帳單金額不變，但重新產生月結會改成新價，要維持舊價就直接鎖定月結。部署前後的檢查 SQL 在 `docs/launch/production-cutover-runbook.md` S6。
 - 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式不會恢復舊價格。
 - 驗證：`src/lib/billing-plan-prices-migration.db.test.ts`。
+
+## 2026-12-29 較便宜的方案下個月 1 日才換（A22-03）
+
+- 沒有新增 model、欄位或 migration。`VendorSubscription.status`（自由字串，沒有 CHECK）多兩個值：`scheduled`（預約下個月生效，`startedAt` = 該月 1 日 00:00 UTC，`endedAt` 為空）與 `schedule_cancelled`（取消，`endedAt` = 取消時間）。
+- 不變量：
+  - 讀方案的地方只認 `active`／`ended`（月結、額度、推薦、報表）或 `pending_payment`／`payment_failed`／`payment_superseded`（結帳），所以兩個新值在生效前沒有作用。
+  - 每個商家最多一筆 `scheduled`：建立前先在同一個 Serializable 交易取消舊的。
+  - 生效時舊方案 `endedAt` 與新方案 `startedAt` 都等於預定的 1 日，不是執行時間（`src/lib/scheduled-plan-change.ts`）。
+  - 一筆 `scheduled` 只在當時還有有效的付費方案、而且目標方案仍 `isActive` 時才會變成 `active`。
+- 退版：沒有 migration，所以 `prisma/rollback-compatibility.json` 不用登記（它只登記 migration）。只回滾程式時，舊程式不會讓 `scheduled` 生效，商家頁面也看不到預約，已確認改成較便宜方案的商家下個月會照原方案收費，和他們確認過的不同。回滾前先唯讀查出受影響的列：
+  ```sql
+  -- 預約中的方案（新流程沒有付款）
+  SELECT s."id", s."vendorId", s."planId", s."startedAt" FROM "VendorSubscription" s WHERE s."status" = 'scheduled' ORDER BY s."startedAt";
+  -- 其中已收款的（規則上線前的結帳單）
+  SELECT s."id", s."vendorId", p."id" AS "paymentTransactionId", p."grossAmountCents", p."status"
+  FROM "VendorSubscription" s JOIN "PaymentTransaction" p ON p."vendorId" = s."vendorId" AND p."metadata"->>'platformSubscriptionId' = s."id"
+  WHERE s."status" = 'scheduled' AND p."paymentMode" = 'platform' AND p."status" IN ('paid', 'partially_refunded');
+  ```
+  有列時，回滾前二選一並記錄：(1) 每月 1 日由平台人員手動生效：結束舊方案、啟用預約、更新 `VendorUsageLimit` 額度，時間一律用預定的 1 日 00:00 UTC；或 (2) 改成 `schedule_cancelled` 並逐一通知商家「這次更換沒有生效」。已收款的列不論選哪一種，未生效的那筆款項由財務退款。
+- 驗證：`src/lib/scheduled-plan-change.db.test.ts`（loopback 拋棄式 PostgreSQL，`public` 與 `wp18_ci` schema 各跑一次）。

@@ -1,6 +1,8 @@
 import { Prisma, type BillingPlan, type PrismaClient } from "@prisma/client";
 import { auditSnapshot } from "@/lib/audit";
 import { BETA_PLAN, BETA_PLAN_CODE, BETA_PLAN_END_REASON_MAX_LENGTH } from "@/lib/beta-plan";
+import { alertPlatformPaymentWorkItems, type PlatformPaymentWorkItemRecording } from "@/lib/platform-payment-work-items";
+import { cancelScheduledPlan, readVendorPlanState } from "@/lib/scheduled-plan-change";
 import { isTransientTransactionConflict, runSerializable } from "@/lib/serializable-retry";
 
 /**
@@ -97,7 +99,10 @@ export async function applyBetaPlan(
 ): Promise<ApplyBetaPlanResult> {
   if (!VENDOR_ID.test(input.vendorId)) return { status: "invalid" };
   const now = input.now ?? new Date();
-  return runBetaPlanTransaction(db, async (tx): Promise<ApplyBetaPlanResult> => {
+  // Money of a cancelled scheduled plan, alerted after the commit (A22-03); each attempt starts again.
+  let workItems: PlatformPaymentWorkItemRecording[] = [];
+  const result = await runBetaPlanTransaction(db, async (tx): Promise<ApplyBetaPlanResult> => {
+    workItems = [];
     const vendor = await tx.vendor.findUnique({ where: { id: input.vendorId }, select: { id: true } });
     if (!vendor) return { status: "not_found" };
     const vendorId = vendor.id;
@@ -107,6 +112,8 @@ export async function applyBetaPlan(
 
     const plan = await findOrCreateBetaPlan(tx);
     if (!isUsableBetaPlan(plan)) return { status: "plan_invalid", vendorId };
+    // A plan scheduled for next month needs a paid plan to replace (A22-03); it never ends this one.
+    workItems = await cancelScheduledPlan(tx, { state: await readVendorPlanState(tx, vendorId), reason: "beta_plan_applied", at: now, actor: { id: input.actorUserId, label: "platform_admin", ipAddress: input.ipAddress, userAgent: input.userAgent } });
 
     const subscription = await tx.vendorSubscription.create({
       data: { vendorId, planId: plan.id, status: "active", startedAt: now, ...FIRST_SUBSCRIPTION_DEFAULTS },
@@ -146,6 +153,8 @@ export async function applyBetaPlan(
     });
     return { status: "applied", vendorId };
   });
+  if (result.status === "applied") alertPlatformPaymentWorkItems(workItems);
+  return result;
 }
 
 /**

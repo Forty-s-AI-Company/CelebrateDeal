@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   monthRange: vi.fn(),
   generateSettlementForVendor: vi.fn(),
   subscriptionFindMany: vi.fn(),
+  applyDuePlanChanges: vi.fn(),
   vendorIdsWithSettlementMoney: vi.fn(),
   invoiceUpdateMany: vi.fn(),
 }));
@@ -29,6 +30,7 @@ vi.mock("@/lib/billing-cycle", () => ({
   BillingCycleError: mocks.BillingCycleError,
   generateSettlementForVendor: mocks.generateSettlementForVendor,
 }));
+vi.mock("@/lib/scheduled-plan-change", () => ({ applyDuePlanChanges: mocks.applyDuePlanChanges }));
 vi.mock("@/lib/settlement-money", () => ({ vendorIdsWithSettlementMoney: mocks.vendorIdsWithSettlementMoney }));
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
@@ -63,6 +65,12 @@ beforeEach(() => {
 });
 
 describe("runBillingCycleJob", () => {
+  it("still settles every vendor when starting the scheduled cheaper plans fails (A22-03)", async () => {
+    mocks.applyDuePlanChanges.mockRejectedValueOnce(new Error("synthetic"));
+    await expect(runBillingCycleJob(now)).resolves.toMatchObject({ processed: 1, failed: 0 });
+    expect(mocks.generateSettlementForVendor).toHaveBeenCalledOnce();
+  });
+
   it("processes each vendor with a plan once, skips future cycle days, and marks overdue invoices", async () => {
     await expect(runBillingCycleJob(now)).resolves.toEqual({
       monthKey: "2026-07",

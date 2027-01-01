@@ -1,5 +1,6 @@
 import { applyPlatformBillingRefund, platformBillingRefundAudit, repairPlatformBillingRefund } from "@/lib/platform-billing-refund";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
+import { alertDuePlanResult, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
 import { createHash } from "node:crypto";
 import { Prisma, type PaymentTransaction, type PrismaClient, type RefundRecord } from "@prisma/client";
 import {
@@ -111,7 +112,10 @@ export async function reconcilePayUniRefund(input: {
   actor: RefundReconciliationActor;
   now?: Date;
 }): Promise<RefundReconciliationResult> {
+  // A22-03: alerted after the commit.
+  const planAlerts: PlanScheduleAlert[] = [];
   const outcome = await input.db.$transaction(async (tx) => {
+    planAlerts.length = 0;
     const transaction = await tx.paymentTransaction.findUnique({ where: { id: input.transactionId } }) as TransactionRow | null;
     if (!transaction) throw new PayUniRefundReconciliationError("transaction_not_found");
     validatePayUniRefundSnapshot(transaction, input.providerSnapshot);
@@ -138,7 +142,7 @@ export async function reconcilePayUniRefund(input: {
     ) {
       // Historical refunds can have a complete ledger but no entitlement projection.
       // Repair inside this same transaction; replay never creates another refund.
-      await applyPlatformSubscriptionRefundProjection(tx, transaction, input.now ?? new Date());
+      await applyPlatformSubscriptionRefundProjection(tx, transaction, input.now ?? new Date(), planAlerts);
       await repairPlatformBillingRefund(tx, transaction, input.now ?? new Date());
       return {
         result: {
@@ -240,7 +244,7 @@ export async function reconcilePayUniRefund(input: {
       trustedCheckoutMetadata: transaction.metadata,
       occurredAt: now,
     });
-    await applyPlatformSubscriptionRefundProjection(tx, updated, now);
+    await applyPlatformSubscriptionRefundProjection(tx, updated, now, planAlerts);
     // A21-03: the referral commission and invoice of a platform payment.
     const billingRefund = await applyPlatformBillingRefund(tx, {
       payment: updated,
@@ -288,6 +292,7 @@ export async function reconcilePayUniRefund(input: {
     };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
+  planAlerts.forEach(alertDuePlanResult);
   if (outcome.postRefund) {
     await applyPostRefundAfterCommit(input.db, { ...outcome.postRefund, paymentTransactionId: outcome.result.transactionId });
   }

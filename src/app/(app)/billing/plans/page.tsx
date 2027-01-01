@@ -23,6 +23,9 @@ import { BillingPlanCheckoutForm } from "@/components/billing-plan-checkout-form
 import { payUniStagingPlanRetryPermit, payUniStagingPlanTestAllowed, payUniStagingPlanTestAvailability, PAYUNI_PRODUCTION_UPP_URL } from "@/lib/payuni-staging-plan-test";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 import { openPlanSupersededPayments } from "@/lib/platform-payment-work-items";
+import { isPlanDowngrade, nextPlanMonthStart } from "@/lib/plan-downgrade";
+import { SCHEDULED_PLAN_STATUS } from "@/lib/scheduled-plan-change";
+import { CheaperPlanForm, PlanStartedNotice, ScheduledPlanNotice } from "./scheduled-plan";
 
 function formatPlanCurrency(cents: number) {
   return formatCurrency(cents);
@@ -252,7 +255,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   const transactionId = queryValue(query.transactionId);
   const referralPresentationPromise = loadPlatformReferralPresentation({ userId, vendorId: vendor.id });
   const livePreview = process.env.VERCEL_ENV === "preview" && process.env.PAYUNI_ENV === "production";
-  const [plans, currentSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount, paymentsNeedingPlatform] = await Promise.all([
+  const [plans, currentSubscription, scheduledSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount, paymentsNeedingPlatform] = await Promise.all([
     getDb().billingPlan.findMany({
       where: livePreview ? {
         OR: [
@@ -265,6 +268,11 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
     getDb().vendorSubscription.findFirst({
       where: { vendorId: vendor.id, status: "active" },
       include: { plan: true },
+      orderBy: { startedAt: "desc" },
+    }),
+    getDb().vendorSubscription.findFirst({
+      where: { vendorId: vendor.id, status: SCHEDULED_PLAN_STATUS },
+      select: { startedAt: true, plan: { select: { name: true } } },
       orderBy: { startedAt: "desc" },
     }),
     loadPendingPlanCheckout(vendor.id, transactionId, canManageBilling),
@@ -282,6 +290,9 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   const checkout = pendingCheckout;
   const formAction = checkout?.mode === "form_post" ? allowedPaymentUrl(checkout.formAction) : null;
   const checkoutUrl = checkout?.mode === "redirect" ? allowedPaymentUrl(checkout.checkoutUrl) : null;
+  const nextMonth = nextPlanMonthStart(new Date());
+  // A22-03: a cheaper plan starts next month, without a payment or a first-purchase discount.
+  const startsNextMonth = (plan: BillingPlan) => isPlanDowngrade(plan, currentSubscription);
 
   return (
     <>
@@ -298,6 +309,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
           方案已更新，新的月費與額度會套用到既有月結流程。
         </p>
       ) : null}
+      <PlanStartedNotice status={status} />
       {status === "current" ? (
         <p role="status" className="mb-4 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-800">
           這已經是目前方案，沒有建立重複訂閱。
@@ -336,6 +348,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
       <Card className="mb-4 bg-blue-50/60">
         <p className="text-sm font-medium text-slate-600">目前方案</p>
         <p className="mt-1 text-xl font-semibold text-slate-950">{currentSubscription?.plan.name ?? "尚未選擇"}</p>
+        <ScheduledPlanNotice csrfToken={csrfToken} scheduled={scheduledSubscription} canCancel={canManageBilling} />
         <p className="mt-1 text-sm text-slate-500">
           平台方案付款會建立一筆綁定方案的待付款交易；收到可信的已付款通知前，不會啟用新方案。
         </p>
@@ -365,7 +378,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <Badge tone={plan.isActive ? "blue" : "gray"}>{plan.isActive ? plan.code : plan.code.replace("staging-payuni-", "")}</Badge>
             </div>
             <p className="text-3xl font-bold text-slate-950">{formatPlanCurrency(plan.monthlyPriceCents)}</p>
-            {currentSubscription?.planId === plan.id ? null : <FirstPaymentDiscount plan={plan} discountBps={planDiscountBps(plan, referralPresentation)} />}
+            {currentSubscription?.planId === plan.id || startsNextMonth(plan) ? null : <FirstPaymentDiscount plan={plan} discountBps={planDiscountBps(plan, referralPresentation)} />}
             <div className="grid gap-2 text-sm text-slate-600">
               <PlanRow label="內含播放" value={`${Math.round(plan.includedStreamMinutes / 60).toLocaleString()} 小時 / 月`} />
               <PlanRow label="內含活動" value={`${plan.includedEvents.toLocaleString()} 場 / 月`} />
@@ -382,6 +395,8 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <button type="button" disabled className="inline-flex h-10 w-full items-center justify-center rounded-md bg-slate-200 px-4 text-sm font-semibold text-slate-600">
                 目前方案
               </button>
+            ) : canManageBilling && currentSubscription && startsNextMonth(plan) ? (
+              <CheaperPlanForm csrfToken={csrfToken} plan={plan} currentPlanName={currentSubscription.plan.name} startsAt={nextMonth} />
             ) : canManageBilling ? (
               <BillingPlanCheckoutForm
                 csrfToken={csrfToken}
