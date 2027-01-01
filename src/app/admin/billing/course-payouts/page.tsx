@@ -14,7 +14,7 @@ const RECORDED_ROWS_SHOWN = 100;
  * The minimum applies to one team membership (readPromoterBalances), not to the person: a student
  * in two teams of the same merchant has two balances, two cards and two transfers.
  */
-const PAYOUT_UNIT_RULE = `每位學生在每個推廣團隊分開累積，滿 ${MINIMUM} 才匯款；同一位學生參加兩個團隊，會分成兩張卡片、兩筆匯款。`;
+const PAYOUT_UNIT_RULE = `每位學生在每個團隊分開累積，滿 ${MINIMUM} 才匯款；同一位學生參加兩個團隊，會分成兩張卡片、兩筆匯款。`;
 
 const errorMessages: Record<string, string> = {
   invalid_outcome: "請填寫匯款編號或作廢原因，資料未儲存。",
