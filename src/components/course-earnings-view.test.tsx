@@ -11,7 +11,7 @@ vi.mock("@/lib/course-earnings", () => ({ readCourseEarnings: mocks.readCourseEa
 
 import CourseEarningsPage from "@/app/(app)/course-earnings/page";
 
-const totals = { pendingConfirmationCents: 40_000, payableCents: 80_000, accumulatingCents: 0, paidByMerchantCents: 0, paidCents: 0, lifetimeCents: 120_000 };
+const totals = { pendingConfirmationCents: 40_000, payableCents: 80_000, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 0, paidCents: 0, lifetimeCents: 120_000 };
 const item: CourseEarningItem = {
   allocationId: "allocation-1", occurredAt: new Date("2026-07-10T04:00:00.000Z"), courseName: "合成課程", priceCents: 1_000_000,
   shareBps: 1_250, amountCents: 125_000, refundedCents: 0, currency: "TWD", status: "payable",
@@ -48,11 +48,28 @@ describe("course earnings card and detail (A22-07)", () => {
     expect(html).toContain("退款扣回 -NT$1,250");
   });
 
-  it("says the balance waits for the minimum, without rounding it up", () => {
-    const html = render(earnings({ totals: { ...totals, payableCents: 0, accumulatingCents: 49_950 } }));
-    expect(html).toContain("NT$499.50 累積中，滿 NT$500 匯款");
-    expect(render(earnings({ totals: { ...totals, accumulatingCents: 60_000 } }))).toContain("NT$600 等待爭議結果");
-    expect(render(earnings())).not.toContain("累積中，滿");
+  /** The text of one total card: label, amount and hint. */
+  const total = (html: string, label: string) =>
+    html.match(new RegExp(`<p class="text-sm text-slate-500">${label}</p>(?:<p[^>]*>[^<]*</p>)+`, "u"))?.[0].replace(/<[^>]+>/gu, " ").replace(/\s+/gu, " ").trim();
+  const withTotals = (override: Partial<typeof totals>) => render(earnings({ totals: { ...totals, ...override } }));
+
+  it("shows the accumulating balance with the minimum, without rounding it up", () => {
+    expect(total(withTotals({ accumulatingCents: 49_950 }), "累積中")).toBe("累積中 NT$499.50 滿 NT$500 匯款");
+    expect(total(render(earnings()), "累積中")).toBe("累積中 NT$0");
+  });
+
+  it("never calls an accumulating balance a dispute, and says what a negative one does", () => {
+    const refunding = withTotals({ accumulatingCents: 60_000 });
+    expect(total(refunding, "累積中")).toBe("累積中 NT$600 扣掉退款後滿 NT$500 匯款");
+    expect(refunding).not.toContain("等待爭議結果</p>");
+    expect(total(withTotals({ accumulatingCents: -60_000 }), "累積中")).toBe("累積中 -NT$600 之後的分潤會先扣回 NT$600");
+  });
+
+  it("shows money held for a dispute in its own card, only when there is some", () => {
+    const held = withTotals({ accumulatingCents: 10_000, disputeHeldCents: 80_000 });
+    expect(total(held, "等待爭議結果")).toBe("等待爭議結果 NT$800");
+    expect(total(held, "累積中")).toBe("累積中 NT$100 滿 NT$500 匯款");
+    expect(total(render(earnings()), "等待爭議結果")).toBeUndefined();
   });
 
   it("shows the merchant-paid total only when there is one, the empty state, and page links", () => {

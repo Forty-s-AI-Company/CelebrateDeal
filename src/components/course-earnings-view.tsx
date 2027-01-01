@@ -51,16 +51,19 @@ function Detail({ label, children }: { label: string; children: React.ReactNode 
 
 export function CourseEarningsView({ earnings, basePath }: { earnings: CourseEarnings; basePath: string }) {
   const { totals, items, page, pageCount, minimumPayoutCents } = earnings;
-  const waiting = totals.accumulatingCents;
-  const waitingHint = waiting === 0 ? undefined : waiting < minimumPayoutCents
-    ? `${money(waiting)} 累積中，滿 ${money(minimumPayoutCents)} 匯款`
-    : `${money(waiting)} 等待爭議結果`;
+  const { accumulatingCents: accumulating, disputeHeldCents: held } = totals;
+  const offsetHint = (cents: number) => `之後的分潤會先扣回 ${money(-cents)}`;
+  // At or above the minimum it still accumulates when a refund that is not confirmed yet takes it below.
+  const accumulatingHint = accumulating === 0 ? undefined : accumulating < 0 ? offsetHint(accumulating)
+    : `${accumulating < minimumPayoutCents ? "" : "扣掉退款後"}滿 ${money(minimumPayoutCents)} 匯款`;
   return (
     <>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Total label="總累積" cents={totals.lifetimeCents} />
         <Total label="待確認" cents={totals.pendingConfirmationCents} />
-        <Total label="可匯款" cents={totals.payableCents} hint={waitingHint} />
+        <Total label="可匯款" cents={totals.payableCents} />
+        <Total label="累積中" cents={accumulating} hint={accumulatingHint} />
+        {held !== 0 ? <Total label="等待爭議結果" cents={held} hint={held < 0 ? offsetHint(held) : undefined} /> : null}
         <Total label="已匯款" cents={totals.paidCents} />
         {totals.paidByMerchantCents !== 0 ? <Total label="由商家付款" cents={totals.paidByMerchantCents} /> : null}
       </div>
