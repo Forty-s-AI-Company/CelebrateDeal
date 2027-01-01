@@ -245,6 +245,10 @@ describe("admin settlement source attribution", () => {
     await expect(page()).resolves.not.toContain("學生分潤（平台代付）");
     mocks.settlementFindMany.mockResolvedValue([settlement({ coursePromoterShareCents: BigInt(12_300) })]);
     await expect(page()).resolves.toMatch(/學生分潤（平台代付）<\/p><p[^>]*>(?:NT)?\$123</u);
+    mocks.settlementFindMany.mockResolvedValue([settlement({ coursePromoterShareCents: BigInt(-4_500) })]);
+    const given = await page();
+    expect(given).toMatch(/退回的學生分潤<\/p><p[^>]*>(?:NT)?\$45</u);
+    expect(given).not.toContain("學生分潤（平台代付）");
   });
 
   it("names the earlier month to lock first, read from the settlement (A20-11 round 2)", async () => {

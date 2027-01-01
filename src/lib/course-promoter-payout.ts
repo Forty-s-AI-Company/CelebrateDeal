@@ -14,7 +14,7 @@ import { firstOpenSettlementMonthKey } from "@/lib/settlement-period";
  * functions must run in a Serializable transaction and return without a change
  * when exactly this outcome was already recorded.
  */
-export type CoursePromoterPayoutErrorCode = "conflict" | "below_minimum" | "dispute_open" | "nothing_to_void";
+export type CoursePromoterPayoutErrorCode = "conflict" | "below_minimum" | "dispute_open" | "nothing_to_void" | "sole_share";
 
 export class CoursePromoterPayoutError extends Error {
   constructor(readonly code: CoursePromoterPayoutErrorCode) {
@@ -28,6 +28,8 @@ type OutcomeInput = {
   /** The rows the finance page showed. They must still be exactly the unpaid ones, so nobody records another amount than they transferred. */
   payoutIds: readonly string[];
   actor: { id: string; role: string };
+  /** Read before the transaction, as for the other finance outcomes. */
+  request?: { ipAddress: string | null; userAgent: string | null };
 };
 
 async function alreadyRecorded(tx: Prisma.TransactionClient, input: OutcomeInput, outcome: Partial<Pick<CoursePayout, "status" | "outcomeReference" | "outcomeReason">>) {
@@ -88,6 +90,8 @@ async function recordOutcome(
       targetId: input.membershipId,
       before: auditSnapshot({ status: "pending", payouts: payouts.map(({ id, monthKey, finalAmountCents }) => ({ id, monthKey, finalAmountCents })) }),
       after: auditSnapshot({ ...data, totalCents: unpaidCents, ...audit }),
+      ipAddress: input.request?.ipAddress ?? null,
+      userAgent: input.request?.userAgent ?? null,
     },
   });
 }
@@ -143,18 +147,24 @@ export async function voidCoursePromoter(tx: Prisma.TransactionClient, input: Ou
   const occurredAt = new Date();
   const settlementMonthKey = await firstOpenSettlementMonthKey(tx, vendorId, utcMonthKey(occurredAt));
   let openCents = returnedCents;
+  const reversals: Array<{ shareId: string; teacherId: string; amountCents: number }> = [];
   for (const share of await remainingShares(tx, balance)) {
     if (openCents === 0) break;
     const amountCents = Math.min(openCents, share.remainingCents);
     openCents -= amountCents;
-    const entry = { vendorId, providerName: "finance-admin", eventIdentity: `course-payout:void:${balance.payouts[0]!.id}:${share.id}`, occurredAt, settlementMonthKey };
-    await appendCourseCommissionLedgerEntry(tx, { ...entry, courseCommissionAllocationId: share.id, entryType: "reversal", amountCents: -amountCents });
     const teacher = await tx.courseCommissionAllocation.findFirst({
       where: { vendorId, paymentTransactionId: share.paymentTransactionId, recipientRole: "content_owner" },
       select: { id: true },
     });
-    if (teacher) await appendCourseCommissionLedgerEntry(tx, { ...entry, courseCommissionAllocationId: teacher.id, entryType: "accrual", amountCents });
+    // Review NIT-3: a sale that is all the student's has no teacher's share to take the money; a later refund would find nothing.
+    if (!teacher) throw new CoursePromoterPayoutError("sole_share");
+    reversals.push({ shareId: share.id, teacherId: teacher.id, amountCents });
   }
   if (openCents !== 0) throw new CoursePromoterPayoutError("conflict");
+  for (const { shareId, teacherId, amountCents } of reversals) {
+    const entry = { vendorId, providerName: "finance-admin", eventIdentity: `course-payout:void:${balance.payouts[0]!.id}:${shareId}`, occurredAt, settlementMonthKey };
+    await appendCourseCommissionLedgerEntry(tx, { ...entry, courseCommissionAllocationId: shareId, entryType: "reversal", amountCents: -amountCents });
+    await appendCourseCommissionLedgerEntry(tx, { ...entry, courseCommissionAllocationId: teacherId, entryType: "accrual", amountCents });
+  }
   await recordOutcome(tx, { ...input, membershipId }, balance, { status: "void", outcomeReason: input.reason, voidSettlementMonthKey: settlementMonthKey }, { returnedCents });
 }

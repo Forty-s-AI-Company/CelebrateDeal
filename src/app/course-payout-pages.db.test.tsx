@@ -76,4 +76,18 @@ describe("course payout pages on PostgreSQL (A22-06)", { timeout: 60_000 }, () =
     expect(list + detail).not.toContain("<form");
     await expect(MerchantCoursePayoutDetailPage({ params: Promise.resolve({ id: foreign.id }) })).rejects.toThrow("not_found");
   });
+
+  it("adds up every unpaid student row of the merchant, not only the rows the list shows (review MINOR-4)", async () => {
+    const t = await createCourseTenant(db, {});
+    const months = Array.from({ length: 101 }, (_, index) => `${2001 + Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, "0")}`);
+    const row = (monthKey: string, payer: string, finalAmountCents: number) => ({
+      vendorId: t.vendor.id, recipientMembershipId: t.student.id, monthKey, recipientRole: "promoter", payer, commissionAmountCents: finalAmountCents, finalAmountCents,
+    });
+    await db.coursePayout.createMany({ data: [...months.map((monthKey) => row(monthKey, "platform", 1_000)), row("2001-01", "merchant", 500), row("2001-02", "merchant", 500)] });
+    await db.coursePayout.create({ data: { ...row("2001-03", "merchant", 0), recipientMembershipId: t.teacher.id, recipientRole: "content_owner", payer: "settlement", commissionAmountCents: 90_000, finalAmountCents: 90_000 } });
+    mocks.requireVendorFinance.mockResolvedValue({ vendor: t.vendor });
+    const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
+    expect(html).toMatch(/學生分潤，平台待付<\/p><p[^>]*>NT\$1,010</u);
+    expect(html).toMatch(/學生分潤累計，由商家付款<\/p><p[^>]*>NT\$10</u);
+  });
 });

@@ -1,6 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { requestAuditMeta } from "@/lib/audit";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { CoursePromoterPayoutError, payCoursePromoter, voidCoursePromoter } from "@/lib/course-promoter-payout";
@@ -46,7 +47,7 @@ export async function recordCoursePayoutOutcomeAction(formData: FormData) {
     redirect(`${PAGE}?error=invalid_outcome`);
   }
 
-  const outcome = { membershipId, payoutIds, actor: { id: member.id, role: member.role } };
+  const outcome = { membershipId, payoutIds, actor: { id: member.id, role: member.role }, request: await requestAuditMeta() };
   let refused: string | null = null;
   try {
     await runSerializable(

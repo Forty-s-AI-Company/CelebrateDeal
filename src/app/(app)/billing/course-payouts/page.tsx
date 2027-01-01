@@ -15,19 +15,22 @@ function statusTone(status: string) {
 
 export default async function MerchantCoursePayoutsPage() {
   const { vendor } = await requireVendorFinance("/billing/course-payouts");
-  const payouts = await getDb().coursePayout.findMany({
-    where: { vendorId: vendor.id },
-    orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
-    take: 100,
-    include: {
-      recipient: {
-        include: { vendorMember: { include: { user: { select: { name: true } } } } },
+  const db = getDb();
+  const [payouts, platformPending, merchantPaid] = await Promise.all([
+    db.coursePayout.findMany({
+      where: { vendorId: vendor.id },
+      orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
+      take: 100,
+      include: {
+        recipient: {
+          include: { vendorMember: { include: { user: { select: { name: true } } } } },
+        },
       },
-    },
-  });
-  const pendingAmount = (payer: string) => payouts
-    .filter((payout) => payout.status === "pending" && payout.payer === payer)
-    .reduce((sum, payout) => sum + payout.finalAmountCents, 0);
+    }),
+    // Review MINOR-4: totals of every row, not of the rows listed.
+    db.coursePayout.aggregate({ where: { vendorId: vendor.id, recipientRole: "promoter", payer: "platform", status: "pending" }, _sum: { finalAmountCents: true } }),
+    db.coursePayout.aggregate({ where: { vendorId: vendor.id, recipientRole: "promoter", payer: "merchant" }, _sum: { finalAmountCents: true } }),
+  ]);
 
   return (
     <>
@@ -37,8 +40,8 @@ export default async function MerchantCoursePayoutsPage() {
       />
       <div className="mb-6 grid gap-4 md:grid-cols-3">
         <Card><p className="text-sm font-medium text-slate-500">最近月結</p><p className="mt-2 text-3xl font-bold text-slate-950">{payouts.length}</p><p className="mt-1 text-xs text-slate-500">最多顯示最近 100 筆</p></Card>
-        <Card><p className="text-sm font-medium text-slate-500">學生分潤，平台待付</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(pendingAmount("platform"))}</p></Card>
-        <Card className="bg-gradient-to-br from-white to-orange-50"><p className="text-sm font-medium text-slate-500">學生分潤，由商家付款</p><p className="mt-2 text-3xl font-bold text-orange-700">{formatCurrency(pendingAmount("merchant"))}</p></Card>
+        <Card><p className="text-sm font-medium text-slate-500">學生分潤，平台待付</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(platformPending._sum.finalAmountCents ?? 0)}</p></Card>
+        <Card className="bg-gradient-to-br from-white to-orange-50"><p className="text-sm font-medium text-slate-500">學生分潤累計，由商家付款</p><p className="mt-2 text-3xl font-bold text-orange-700">{formatCurrency(merchantPaid._sum.finalAmountCents ?? 0)}</p></Card>
       </div>
 
       {payouts.length === 0 ? (

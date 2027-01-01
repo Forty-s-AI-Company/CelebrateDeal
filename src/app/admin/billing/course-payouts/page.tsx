@@ -16,6 +16,7 @@ const errorMessages: Record<string, string> = {
   below_minimum: `累積中，未滿 ${MINIMUM}，沒有記錄付款。`,
   dispute_open: "這位學生有拒付還沒有結果，沒有記錄付款。",
   nothing_to_void: "扣掉退款後已經沒有可以作廢的金額，沒有變更。",
+  sole_share: "有一筆銷售全部歸這位學生，不能作廢，沒有變更。",
   conflict: "資料已經更新，沒有變更。請依目前的金額再處理一次。",
 };
 

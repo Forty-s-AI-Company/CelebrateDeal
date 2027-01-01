@@ -49,7 +49,8 @@ export function settlementBreakdown(settlement: SettlementAmounts, platformColle
     );
     if (returnedFeeCents !== 0) payoutRows.push({ label: "退回的手續費", cents: returnedFeeCents });
   }
-  if (coursePromoterShareCents !== 0) payoutRows.push({ label: "學生分潤（平台代付）", cents: 0 - coursePromoterShareCents });
+  // Negative: students' shares that were refunded or voided come back to the merchant.
+  if (coursePromoterShareCents !== 0) payoutRows.push({ label: coursePromoterShareCents > 0 ? "學生分潤（平台代付）" : "退回的學生分潤", cents: 0 - coursePromoterShareCents });
   // A negative adjustment never deepens a carry, so less than the stored one can apply.
   const appliedAdjustmentCents = finalPayoutAmountCents + carriedOutCents - payoutableAmountCents;
   payoutRows.push(

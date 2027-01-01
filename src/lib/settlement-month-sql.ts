@@ -1,6 +1,10 @@
 import { Prisma } from "@prisma/client";
 
+import { PLATFORM_PAID_PROMOTER_SQL } from "@/lib/course-share-month";
 import { SETTLED_PAYMENT_STATUSES } from "@/lib/settlement-month-scope";
+import { SETTLEMENT_MONTH_SQL } from "@/lib/settlement-month-key-sql";
+
+export { SETTLEMENT_MONTH_SQL };
 
 /**
  * A20-11: the settlement-month rules as SQL, for reads over many merchants
@@ -15,8 +19,6 @@ const REVENUE = Prisma.sql`(p."purpose" = 'buyer_order' OR (p."purpose" = 'uncla
 /** SETTLED_PAYMENT_STATUSES and SETTLEMENT_REVENUE_TRANSACTION_WHERE. */
 export const SETTLED_REVENUE_SQL = Prisma.sql`p."status" IN (${Prisma.join(SETTLED_PAYMENT_STATUSES)}) AND ${REVENUE}`;
 
-/** The month settlementMonthPaymentWhere puts a payment in. */
-export const SETTLEMENT_MONTH_SQL = Prisma.sql`COALESCE(p."settlementMonthKey", to_char(p."occurredAt", 'YYYY-MM'))`;
 
 export const CURRENT_MONTH_SQL = Prisma.sql`to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM')`;
 
@@ -68,8 +70,10 @@ export function monthsWithoutSettlementSql(months?: { oldest: string; newest: st
       UNION ALL
       SELECT e."vendorId", e."settlementMonthKey", 0, 0, 0, 0, 0, -sum(e."amountCents")
       FROM "CourseCommissionLedgerEntry" e
-      JOIN "CourseCommissionAllocation" a ON a."vendorId" = e."vendorId" AND a."id" = e."courseCommissionAllocationId" AND a."recipientRole" = 'promoter'
-      WHERE e."amountCents" < 0 AND e."settlementMonthKey" IS NOT NULL AND ${inMonths(Prisma.sql`e."settlementMonthKey"`)} GROUP BY 1, 2
+      JOIN "CourseCommissionAllocation" a ON a."vendorId" = e."vendorId" AND a."id" = e."courseCommissionAllocationId"
+      JOIN "PaymentTransaction" p ON p."vendorId" = a."vendorId" AND p."id" = a."paymentTransactionId"
+      WHERE e."amountCents" < 0 AND e."settlementMonthKey" IS NOT NULL AND ${inMonths(Prisma.sql`e."settlementMonthKey"`)}
+        AND ${PLATFORM_PAID_PROMOTER_SQL} GROUP BY 1, 2
     ) money
     WHERE NOT EXISTS (SELECT 1 FROM "Settlement" s WHERE s."vendorId" = money."vendorId" AND s."monthKey" = money."monthKey")
     GROUP BY 1, 2

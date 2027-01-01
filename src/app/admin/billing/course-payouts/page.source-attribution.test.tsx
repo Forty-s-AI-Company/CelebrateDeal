@@ -100,5 +100,6 @@ describe("platform course payout page (A22-06)", () => {
     await expect(render("below_minimum")).resolves.toContain("未滿 NT$500，沒有記錄付款");
     await expect(render("dispute_open")).resolves.toContain("拒付還沒有結果");
     await expect(render("conflict")).resolves.toContain("資料已經更新");
+    await expect(render("sole_share")).resolves.toContain("不能作廢");
   });
 });

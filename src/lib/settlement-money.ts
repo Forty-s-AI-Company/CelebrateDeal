@@ -1,6 +1,7 @@
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 
 import { monthRange, SETTLEMENT_REVENUE_TRANSACTION_WHERE } from "@/lib/billing";
+import { PLATFORM_PAID_PROMOTER_SQL } from "@/lib/course-share-month";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
 import { monthsWithoutSettlementSql, type UnsettledMoney, type UnsettledMoneyRow } from "@/lib/settlement-month-sql";
@@ -13,7 +14,7 @@ import { monthsWithoutSettlementSql, type UnsettledMoney, type UnsettledMoneyRow
  * number of merchants.
  */
 export async function vendorIdsWithSettlementMoney(
-  db: Pick<PrismaClient, "paymentTransaction" | "refundRecord" | "settlementAdjustmentLedgerEntry" | "courseCommissionLedgerEntry" | "settlement">,
+  db: Pick<PrismaClient, "paymentTransaction" | "refundRecord" | "settlementAdjustmentLedgerEntry" | "settlement" | "$queryRaw">,
   monthKey: string,
   vendorIds?: readonly string[],
 ) {
@@ -32,8 +33,15 @@ export async function vendorIdsWithSettlementMoney(
       where: { ...scope, monthKey, status: "processed", paymentTransaction: SETTLEMENT_REVENUE_TRANSACTION_WHERE },
     }),
     db.settlementAdjustmentLedgerEntry.groupBy({ by: ["vendorId"], where: { ...scope, targetMonthKey: monthKey, amountCents: { not: 0 } } }),
-    // Every other course share belongs to a payment or a refund of the month.
-    db.courseCommissionLedgerEntry.groupBy({ by: ["vendorId"], where: { ...scope, settlementMonthKey: monthKey, amountCents: { not: 0 }, allocation: { recipientRole: "promoter" } } }),
+    // Every other course share belongs to a payment or a refund of the month; a share the merchant pays is not the platform's money.
+    vendorIds?.length === 0 ? [] : db.$queryRaw<Array<{ vendorId: string }>>`
+      SELECT DISTINCT e."vendorId"
+      FROM "CourseCommissionLedgerEntry" e
+      JOIN "CourseCommissionAllocation" a ON a."vendorId" = e."vendorId" AND a."id" = e."courseCommissionAllocationId"
+      JOIN "PaymentTransaction" p ON p."vendorId" = a."vendorId" AND p."id" = a."paymentTransactionId"
+      WHERE e."settlementMonthKey" = ${monthKey} AND e."amountCents" <> 0 AND ${PLATFORM_PAID_PROMOTER_SQL}
+        ${vendorIds ? Prisma.sql`AND e."vendorId" IN (${Prisma.join([...vendorIds])})` : Prisma.empty}
+    `,
     db.settlement.groupBy({ by: ["vendorId"], where: { ...scope, monthKey, lockedAt: null } }),
   ]);
   return [...new Set([...payments, ...refunds, ...carries, ...courseShares, ...drafts].map((row) => row.vendorId))].sort();

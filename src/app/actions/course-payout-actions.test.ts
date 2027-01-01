@@ -18,6 +18,7 @@ vi.mock("@/lib/course-promoter-payout", () => ({
   CoursePromoterPayoutError: mocks.CoursePromoterPayoutError, payCoursePromoter: mocks.payCoursePromoter, voidCoursePromoter: mocks.voidCoursePromoter,
 }));
 vi.mock("@/lib/db", () => ({ getDb: () => ({ $transaction: mocks.transaction }) }));
+vi.mock("@/lib/audit", () => ({ requestAuditMeta: vi.fn(async () => ({ ipAddress: "198.51.100.7", userAgent: "synthetic-browser" })) }));
 
 import { recordCoursePayoutOutcomeAction } from "./course-payout-actions";
 
@@ -40,7 +41,7 @@ beforeEach(() => {
 
 describe("recordCoursePayoutOutcomeAction", () => {
   it("records a transfer or a void in one Serializable transaction, as the finance admin", async () => {
-    const outcome = { membershipId: "membership-g", payoutIds: ["payout-1", "payout-2"], actor: { id: "finance-1", role: "finance_admin" } };
+    const outcome = { membershipId: "membership-g", payoutIds: ["payout-1", "payout-2"], actor: { id: "finance-1", role: "finance_admin" }, request: { ipAddress: "198.51.100.7", userAgent: "synthetic-browser" } };
     await expect(recordCoursePayoutOutcomeAction(formData())).rejects.toThrow(new RegExp(`${PAGE}$`, "u"));
     expect(mocks.requireFinanceAdminStepUp).toHaveBeenCalledExactlyOnceWith("/admin/billing/course-payouts");
     expect(mocks.payCoursePromoter).toHaveBeenCalledExactlyOnceWith(tx, { ...outcome, reference: "wire-1" });

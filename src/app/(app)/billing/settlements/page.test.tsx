@@ -174,8 +174,9 @@ describe("/billing/settlements route", () => {
       return Object.fromEntries(groupAmounts(renderToStaticMarkup(await BillingSettlementsPage()), "settlement-payout-group"));
     };
     await expect(payoutRows(10_000)).resolves.toMatchObject({ "學生分潤（平台代付）": -10_000, 撥款金額: 87_000 });
-    await expect(payoutRows(-2_000)).resolves.toMatchObject({ "學生分潤（平台代付）": 2_000, 撥款金額: 99_000 });
-    expect(Object.keys(await payoutRows(0))).not.toContain("學生分潤（平台代付）");
+    await expect(payoutRows(-2_000)).resolves.toMatchObject({ 退回的學生分潤: 2_000, 撥款金額: 99_000 });
+    expect(Object.keys(await payoutRows(-2_000))).not.toContain("學生分潤（平台代付）");
+    expect(Object.keys(await payoutRows(0)).filter((label) => label.includes("學生分潤"))).toEqual([]);
   });
 
   it("explains a negative month, and keeps separately invoiced fees out of the payout", async () => {

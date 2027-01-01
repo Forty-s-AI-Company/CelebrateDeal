@@ -1681,5 +1681,31 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
   - `CoursePayout` 只在鎖定時建立一次，金額之後不變；`finalAmountCents = commissionAmountCents + adjustmentAmountCents`，可以是負數。
   - 平台不留錢：各月扣下的合計＝已匯給學生＋還欠學生的（含未鎖定月份）。
   - 舊列（`recipientRole`、`payer` 為 NULL）只供顯示，平台不會付。
-- 部署順序：migration 先於程式。正式站沒有課程月結資料。退版：已登記 `prisma/rollback-compatibility.json`：`compatible`；退版期間不要產生或鎖定月結，也不要記錄課程出款。
-- 驗證：`src/lib/course-settlement.db.test.ts`、`src/lib/course-earnings.db.test.ts`。
+- `20261229110100_course_promoter_settlement_validate`（審查 NIT-2）：獨立交易，只有六句 `VALIDATE CONSTRAINT`（SHARE UPDATE EXCLUSIVE，不擋讀寫）。既有列都符合，不需要部署前檢查。
+- 部署順序：migration 先於程式。正式站沒有課程月結資料。
+
+### A22-06 退版（審查 MINOR-1）
+
+`prisma/rollback-compatibility.json` 登記 `incompatible`：**有課程銷售時不相容**，沒有課程銷售時舊程式不受影響。
+
+舊程式在退版期間的行為：課程退款、拒付敗訴、作廢寫進帳目時沒有 `settlementMonthKey`，並改寫銷售月份（通常已鎖定）的待付 `CoursePayout`；它鎖定月結時不扣學生分潤。結果是學生那份退款不會還給商家（平台留下錢），而且新程式記錄匯款會一直回 `conflict`。退款通知與 PayUni 退款在退版期間停不下來，所以「不要鎖定、不要記錄出款」不足以避免。
+
+退版前：`SELECT count(*) FROM "CourseCommissionAllocation";` 不是 0 就不要退到 A22-06 之前；真的要退，退版期間先停用課程商品的退款，並在重新部署後做下面的檢查與修正。
+
+重新部署新程式後、產生／鎖定任何月結或記錄課程出款之前，執行三個唯讀查詢（與 `src/lib/course-rollback-check.ts` 相同，`course-rollback-check.db.test.ts` 鎖住兩者一致），三個都要是 0 列：
+
+1. 沒有月份的沖回帳目：
+   `SELECT e."vendorId", e."id", e."entryType", e."amountCents", e."createdAt" FROM "CourseCommissionLedgerEntry" e WHERE e."settlementMonthKey" IS NULL AND e."entryType" IN ('refund', 'reversal', 'dispute_lost') AND e."amountCents" <> 0 ORDER BY e."vendorId", e."createdAt", e."id";`
+2. 舊程式鎖定、沒有付款方、但有課程銷售的月份（A22-06 部署前鎖定的月份也會列出，用 `lockedAt` 和部署時間區分）：
+   `SELECT s."vendorId", s."monthKey", s."lockedAt" FROM "Settlement" s WHERE s."lockedAt" IS NOT NULL AND s."coursePromoterPayer" IS NULL AND EXISTS (SELECT 1 FROM "CourseCommissionAllocation" a JOIN "PaymentTransaction" p ON p."vendorId" = a."vendorId" AND p."id" = a."paymentTransactionId" WHERE a."vendorId" = s."vendorId" AND COALESCE(p."settlementMonthKey", to_char(p."occurredAt", 'YYYY-MM')) = s."monthKey") ORDER BY s."vendorId", s."monthKey";`
+3. 鎖定後金額被改過的出款列：
+   `SELECT c."vendorId", c."id", c."monthKey", c."recipientMembershipId", c."recipientRole", c."payer", c."finalAmountCents", c."createdAt", c."updatedAt" FROM "CoursePayout" c WHERE c."payer" IS NOT NULL AND c."status" = 'pending' AND c."updatedAt" > c."createdAt" ORDER BY c."vendorId", c."monthKey", c."id";`
+
+有列時的修正（課程目前沒有開放，沒有修資料的腳本；由工程人員在交易內手動處理，並寫 audit）：
+
+- 第 1 項：`refund` 帳目補成同一筆退款的 `RefundRecord.monthKey`；那個月份已鎖定時，改成第一個未鎖定的月份。`reversal`、`dispute_lost` 補第一個未鎖定的月份。
+- 第 3 項：把金額改回鎖定當下的值，也就是 `readCourseSharesOfMonth` 對該月份、該收款人、該付款方的結果（第 1 項修正後，沖回帳目不再屬於這個月份）。`adjustmentAmountCents` 依作廢的 `voidSettlementMonthKey` 重算。
+- 第 2 項：這些月份把學生分潤全額撥給了商家，`CoursePayout` 是沒有付款方的舊列（平台不會付）。對每位學生，用 `readCourseSharesOfMonth` 算出該月學生分潤，在第一個未鎖定的月份以人工調整（`SettlementAdjustmentRequest`，大額需覆核）從商家撥款扣回，再由平台財務另行匯給學生；或請商家自行支付並在 audit 註記。
+- 修正後三個查詢都回 0 列，`readPromoterBalances` 的每位學生都能記錄匯款，才恢復月結。
+
+- 驗證：`src/lib/course-settlement.db.test.ts`、`src/lib/course-earnings.db.test.ts`、`src/lib/course-rollback-check.db.test.ts`。

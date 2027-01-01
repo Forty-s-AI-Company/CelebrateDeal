@@ -19,6 +19,8 @@ vi.mock("@/lib/finance-step-up", () => ({
   requireFinanceAdminStepUp: vi.fn(async () => ({ member: { id: "a2206-finance", role: "finance_admin" }, user: { id: "a2206-finance" }, session: {} })),
 }));
 
+import { headers } from "next/headers";
+
 import { lockSettlementAction } from "@/app/actions";
 import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-actions";
 import { generateSettlementForVendor } from "@/lib/billing-cycle";
@@ -105,7 +107,10 @@ async function lockMonth(t: CourseTenant, monthKey: string) {
   expect(rows._sum.commissionAmountCents ?? 0).toBe(settlement.coursePromoterShareCents);
   const breakdown = settlementBreakdown(settlement, settlement.coursePromoterPayer === "platform");
   expect(breakdown.payoutRows.reduce((sum, row) => sum + row.cents, 0)).toBe(settlement.finalPayoutAmountCents);
-  expect(breakdown.payoutRows.find((row) => row.label === "學生分潤（平台代付）")?.cents ?? 0).toBe(0 - settlement.coursePromoterShareCents);
+  // Review NIT-1: money given back is not something the platform paid.
+  const shareLabel = settlement.coursePromoterShareCents < 0 ? "退回的學生分潤" : "學生分潤（平台代付）";
+  expect(breakdown.payoutRows.find((row) => row.label === shareLabel)?.cents ?? 0).toBe(0 - settlement.coursePromoterShareCents);
+  expect(breakdown.payoutRows.filter((row) => row.label.includes("學生分潤"))).toHaveLength(settlement.coursePromoterShareCents === 0 ? 0 : 1);
   return settlement;
 }
 
@@ -134,7 +139,7 @@ async function expectPlatformKeepsNothing(t: CourseTenant) {
   const openPlatformCents = open.filter((share) => share.payer === "platform").reduce((sum, share) => sum + share.amountCents, 0);
   const openMerchantCents = open.filter((share) => share.payer === "merchant").reduce((sum, share) => sum + share.amountCents, 0);
   expect(Number(withheld._sum.coursePromoterShareCents ?? 0) + openPlatformCents)
-    .toBe((paid._sum.finalAmountCents ?? 0) + totals.payableCents + totals.accumulatingCents + totals.pendingConfirmationCents - openMerchantCents);
+    .toBe((paid._sum.finalAmountCents ?? 0) + totals.payableCents + totals.accumulatingCents + totals.disputeHeldCents + totals.pendingConfirmationCents - openMerchantCents);
   const ledger = await db.courseCommissionLedgerEntry.aggregate({ where: { vendorId: t.vendor.id, allocation: { recipientMembershipId: t.student.id, recipientRole: "promoter" } }, _sum: { amountCents: true } });
   expect(totals.lifetimeCents).toBe(ledger._sum.amountCents ?? 0);
 }
@@ -338,6 +343,8 @@ describe("a merchant that collects by itself (A22-06)", { timeout: 60_000 }, () 
 
 describe("recording a transfer to a student (A22-06)", { timeout: 60_000 }, () => {
   it("adds months up to NT$500 and marks all of them with one transfer, once", async () => {
+    // Review NIT-5: the audit row names the browser, as for the other finance outcomes.
+    vi.mocked(headers).mockResolvedValue(new Headers({ "user-agent": "synthetic-finance-browser" }) as never);
     const t = await createCourseTenant(db, {});
     await sale(t, 499_990, "2026-07-10T00:00:00.000Z");
     await lockMonth(t, JULY);
@@ -359,7 +366,9 @@ describe("recording a transfer to a student (A22-06)", { timeout: 60_000 }, () =
     await expect(record(t, "paid", "OTHER-WIRE", { payoutIds: ids })).resolves.toBe(`${PAGE}?error=conflict`);
     await expect(record(t, "void", "改成不付", { payoutIds: ids })).resolves.toBe(`${PAGE}?error=conflict`);
     const audit = await db.auditLog.findMany({ where: { vendorId: t.vendor.id, action: { startsWith: "mark_course_payout" } } });
-    expect(audit).toEqual([expect.objectContaining({ action: "mark_course_payout_paid", actorId: "a2206-finance", targetType: "TeamMembership", targetId: t.student.id })]);
+    expect(audit).toEqual([expect.objectContaining({
+      action: "mark_course_payout_paid", actorId: "a2206-finance", targetType: "TeamMembership", targetId: t.student.id, userAgent: "synthetic-finance-browser",
+    })]);
     expect(audit[0]!.after).toMatchObject({ outcomeReference: "WIRE", totalCents: 50_000 });
   });
 
@@ -518,3 +527,55 @@ describe("overlapping writes (A22-06)", { timeout: 120_000 }, () => {
     }
   });
 });
+
+describe("review findings (A22-06 review)", { timeout: 60_000 }, () => {
+  it("MINOR-2: a refund of a share the merchant paid is not listed as money to give back", async () => {
+    const t = await createCourseTenant(db, { paymentMode: "byo" });
+    const payment = await sale(t, 100_000, "2026-07-10T00:00:00.000Z");
+    await lockMonth(t, JULY);
+    await refund(t, payment, "partially_refunded", 50_000);
+    setNow("2026-09-05T04:00:00.000Z");
+    expect((await readMonthsWithoutSettlement(db, new Date())).rows.filter((row) => row.vendorId === t.vendor.id)).toEqual([
+      expect.objectContaining({ monthKey: AUGUST, refundCount: 1, courseShareReturnedCents: 0 }),
+    ]);
+    await expect(lockMonth(t, AUGUST)).resolves.toMatchObject({ coursePromoterShareCents: 0, coursePromoterPayer: "merchant" });
+
+    // Without a refund record, a merchant-paid reversal alone is no money of the platform's to settle.
+    const allocation = await db.courseCommissionAllocation.findFirstOrThrow({ where: { vendorId: t.vendor.id, recipientRole: "promoter" } });
+    await db.courseCommissionLedgerEntry.create({
+      data: {
+        vendorId: t.vendor.id, courseCommissionAllocationId: allocation.id, entryType: "reversal", deduplicationKey: randomUUID(), providerName: "synthetic",
+        eventIdentity: randomUUID(), amountCents: -1_000, occurredAt: new Date(), settlementMonthKey: SEPTEMBER,
+      },
+    });
+    await expect(vendorIdsWithSettlementMoney(db, SEPTEMBER, [t.vendor.id])).resolves.toEqual([]);
+  });
+
+  it("MINOR-3: an open chargeback on a merchant-paid sale does not hold the platform's transfer", async () => {
+    const t = await createCourseTenant(db, {});
+    const july = await sale(t, 600_000, "2026-07-10T00:00:00.000Z");
+    await changePaymentMode(t, "byo", "2026-08-01T00:00:00.000Z");
+    await lockMonth(t, JULY);
+    await refund(t, july, "partially_refunded", 100_000);
+    const august = await sale(t, 100_000, "2026-08-12T00:00:00.000Z");
+    await dispute(t, august, "dispute_opened");
+    setNow("2026-09-05T04:00:00.000Z");
+    await lockMonth(t, AUGUST);
+    await expect(balanceOf(t)).resolves.toMatchObject({ unpaidCents: 50_000, state: "payable" });
+    await expect(record(t, "paid", "WIRE")).resolves.toBe(PAGE);
+    // The chargeback still holds the sale's own share, which the merchant pays.
+    await expect(earningsOf(t)).resolves.toMatchObject({ paidCents: 50_000, paidByMerchantCents: 10_000 });
+  });
+
+  it("NIT-3: refuses to void a sale whose whole price is the student's, so a later refund still finds the money", async () => {
+    const t = await createCourseTenant(db, { promoterShareBps: 9_999 });
+    const payment = await sale(t, 100, "2026-07-10T00:00:00.000Z");
+    await lockMonth(t, JULY);
+    await expect(payouts(t, t.teacher.id)).resolves.toEqual([]);
+    await expect(record(t, "void", "資料不符")).resolves.toBe(`${PAGE}?error=sole_share`);
+    await expect(db.coursePayout.count({ where: { vendorId: t.vendor.id, status: "void" } })).resolves.toBe(0);
+    await refund(t, payment, "partially_refunded", 40);
+    await expect(balanceOf(t)).resolves.toMatchObject({ unpaidCents: 100, openDeductionCents: -40 });
+  });
+});
+
