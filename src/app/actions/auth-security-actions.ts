@@ -78,6 +78,9 @@ async function assertPreSessionFormSecurity(formData: FormData, staleFormPath: s
     if (!(error instanceof InvalidCsrfTokenError)) throw error;
     staleToken = true;
   }
+  // No personal data: a spike here for every visitor points at a CSRF_SECRET
+  // mismatch or clock skew rather than forms left open (review MINOR-1).
+  if (staleToken) console.warn("pre_session_form_token_rejected", { form: staleFormPath.split("?")[0] });
   if (staleToken) redirect(staleFormPath);
 }
 
