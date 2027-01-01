@@ -3,9 +3,11 @@ import {
   EMAIL_DAILY_LIMIT_SKIPPED_CODE,
   EMAIL_MONTHLY_LIMIT_DEFERRED_CODE,
   EMAIL_MONTHLY_LIMIT_EXPIRED_CODE,
+  EMAIL_MONTHLY_LIMIT_RESUMED_CODE,
   failureBeforeDailyLimitDeferral,
   isDailyLimitDeferredCode,
   isLimitDeferredCode,
+  isMonthlyLimitResumedCode,
   REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE,
   underlyingDeliveryErrorCode,
 } from "@/lib/email-delivery-limits";
@@ -89,6 +91,11 @@ const REASONS: Readonly<Record<string, Reason>> = {
     text: "本月寄信量已達方案上限，這封行銷信暫停寄送；下個月或改用較高的方案後會自動寄出，暫停超過 7 天就不再寄。",
     tone: "info",
   },
+  // Recheck NIT-N3: let go, waiting its turn; there is no requeue button, so the log says it goes out by itself.
+  [EMAIL_MONTHLY_LIMIT_RESUMED_CODE]: {
+    text: "本月寄信量已有空間，這封行銷信已解除暫停，正在排隊，會自動寄出。",
+    tone: "info",
+  },
   [EMAIL_MONTHLY_LIMIT_EXPIRED_CODE]: {
     text: "本月寄信量已達方案上限，這封行銷信暫停超過 7 天，不會再寄出。",
     tone: "warning",
@@ -123,8 +130,9 @@ export function describeEmailDeliveryReason(code: string | null | undefined): Em
     return { text: DEFERRAL_TEXT, tone: "info", ...(previous ? { earlier: reasonFor(previous) } : {}) };
   }
   const failure = underlyingDeliveryErrorCode(code);
-  if (isLimitDeferredCode(code)) {
-    return { ...reasonFor(EMAIL_MONTHLY_LIMIT_DEFERRED_CODE), ...(failure ? { earlier: reasonFor(failure) } : {}) };
+  if (isLimitDeferredCode(code) || isMonthlyLimitResumedCode(code)) {
+    const reason = reasonFor(isMonthlyLimitResumedCode(code) ? EMAIL_MONTHLY_LIMIT_RESUMED_CODE : EMAIL_MONTHLY_LIMIT_DEFERRED_CODE);
+    return { ...reason, ...(failure ? { earlier: reasonFor(failure) } : {}) };
   }
   return failure ? reasonFor(failure) : null;
 }

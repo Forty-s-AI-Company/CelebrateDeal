@@ -292,6 +292,8 @@ describe("monthly e-mail limit of the vendor's plan (A22-02)", () => {
     const [newer] = await queue(vendor, "sequence_email", 1);
     expect(await dispatchEmailDelivery(old[0]!)).toEqual({ status: "deferred_monthly_limit" });
     expect(await statusesOf([...old, oldFollowup!, newer!])).toEqual(["queued", "queued", "queued", "queued"]);
+    const expiredAudits = () => getDb().auditLog.findMany({ where: { vendorId: vendor.id, action: "email_delivery_expired_monthly_limit" } });
+    await expect(expiredAudits()).resolves.toEqual([]);
 
     vi.setSystemTime(new Date("2026-03-13T00:01:00.000Z"));
     // Asked about the newer one: it stays, and the old backlog ends with the same check.
@@ -300,6 +302,10 @@ describe("monthly e-mail limit of the vendor's plan (A22-02)", () => {
       expect(row).toMatchObject({ status: "suppressed", attemptCount: 0, nextAttemptAt: null, lastErrorCode: EMAIL_MONTHLY_LIMIT_EXPIRED_CODE });
     }
     expect((await rowsOf([newer!]))[0]).toMatchObject({ status: "queued", nextAttemptAt: new Date("2026-03-14T00:00:00.000Z"), lastErrorCode: `monthly_limit_deferred:${ms("2026-03-12T12:00:00.000Z")}` });
+    // Recheck NIT-N1: the ended backlog is audited next to the deferral of the one asked about.
+    const audit = await expiredAudits();
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ targetId: newer, after: { rows: 3, limit: 1, usedThisMonth: 1 } });
     expect(provider.send).not.toHaveBeenCalled();
   });
 
@@ -371,6 +377,25 @@ describe("monthly e-mail limit of the vendor's plan (A22-02)", () => {
     await expect(requeueEmailDelivery({ vendorId: vendor.id, deliveryId: manual!, actorId: "member-1", actorLabel: "owner" })).resolves.toEqual({ status: "requeued", previousStatus: "exhausted" });
     expect((await rowsOf([manual!]))[0]).toMatchObject({ status: "queued", lastErrorCode: marker });
     expect(await dispatchEmailDelivery(manual!)).toEqual({ status: "sent" });
+  });
+
+  it("audits the held backlog it ends when it lets the rest go (A22-02 recheck NIT-N1)", async () => {
+    at("2026-03-24T12:00:00.000Z");
+    const vendor = await createVendor(1);
+    await alreadySent(vendor, 1);
+    const old = await queue(vendor, "sequence_email", 2);
+    expect(await dispatchEmailDelivery(old[0]!)).toEqual({ status: "deferred_monthly_limit" });
+    // 6 days 12 hours later: still held, not ended.
+    vi.setSystemTime(new Date("2026-03-31T00:00:00.000Z"));
+    const [newer] = await queue(vendor, "sequence_email", 1);
+    expect(await dispatchEmailDelivery(newer!)).toEqual({ status: "deferred_monthly_limit" });
+    // April: the newer one is sent; the old ones, held for more than 7 days, end, and the audit says so.
+    vi.setSystemTime(new Date("2026-04-01T00:30:00.000Z"));
+    expect(await dispatchEmailDelivery(newer!)).toEqual({ status: "sent" });
+    expect(await statusesOf(old)).toEqual(["suppressed", "suppressed"]);
+    const audit = await getDb().auditLog.findMany({ where: { vendorId: vendor.id, action: "email_delivery_expired_monthly_limit" } });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ targetId: newer, after: { rows: 2, limit: 1, usedThisMonth: 0 } });
   });
 
   it("marks the rest of the backlog in SQL exactly as it marks one row", async () => {

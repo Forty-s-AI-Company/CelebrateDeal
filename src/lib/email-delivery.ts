@@ -2046,6 +2046,9 @@ function claimDeliveryArgs(candidate: DeliveryClaimCandidate, release: LimitRele
   } satisfies Prisma.EmailDeliveryUpdateManyArgs;
 }
 
+/** Recheck NIT-N1: held backlog that letting the rest go ended, audited after the claim. */
+type LimitEffects = { expiredBacklog: { rows: number; used: number; limit: number } | null };
+
 type LimitHold = {
   outcome: "deferred_daily" | "skipped_daily" | "deferred_monthly" | "expired_monthly";
   rows: number;
@@ -2077,6 +2080,7 @@ async function claimWithinLimits(
   release: LimitRelease | null,
   limits: { daily: number | null; monthly: number },
   monthlyUsage: MonthlyEmailUsageRound,
+  effects: LimitEffects,
 ): Promise<"claimed" | "claimed_elsewhere" | LimitHold> {
   const kind = dailyLimitClass(candidate.trigger);
   return getDb().$transaction(async (tx) => {
@@ -2084,7 +2088,7 @@ async function claimWithinLimits(
     const now = new Date();
     if (kind === "marketing") {
       const used = limits.monthly > 0 ? await monthlyUsage.used(tx, candidate.vendorId, now) : 0;
-      const held = await holdForMonthlyLimit(tx, candidate, { used, limit: limits.monthly }, now);
+      const held = await holdForMonthlyLimit(tx, candidate, { used, limit: limits.monthly }, now, effects);
       if (held) return held;
     }
     const limit = limits.daily ?? Number.POSITIVE_INFINITY;
@@ -2186,6 +2190,7 @@ async function holdForMonthlyLimit(
   candidate: DeliveryClaimCandidate,
   usage: { used: number; limit: number },
   now: Date,
+  effects: LimitEffects,
 ): Promise<"claimed_elsewhere" | LimitHold | null> {
   const full = usage.limit > 0 && usage.used >= usage.limit;
   const heldSince = monthlyLimitHeldSince(candidate.lastErrorCode);
@@ -2194,7 +2199,8 @@ async function holdForMonthlyLimit(
     && now.getTime() - heldSince.getTime() > EMAIL_MONTHLY_LIMIT_HOLD_MAX_MS
     && (full || held);
   if (!full && !expired) {
-    if (held) await releaseMonthlyBacklog(tx, candidate, now);
+    const ended = held ? await releaseMonthlyBacklog(tx, candidate, now) : 0;
+    effects.expiredBacklog = ended > 0 ? { rows: ended, ...usage } : null;
     return null;
   }
   const resumeAt = nextMonthlyLimitCheck(now);
@@ -2207,6 +2213,8 @@ async function holdForMonthlyLimit(
   if (updated.count !== 1) return "claimed_elsewhere";
   const expiredOthers = full ? await expireMonthlyBacklog(tx, candidate.vendorId, now, true) : await releaseMonthlyBacklog(tx, candidate, now);
   const deferredOthers = full ? await deferMonthlyBacklog(tx, candidate.vendorId, now, resumeAt) : 0;
+  // Recheck NIT-N1: ending older backlog next to a deferral is audited too.
+  if (!expired && expiredOthers > 0) effects.expiredBacklog = { rows: expiredOthers, ...usage };
   return expired
     ? { outcome: "expired_monthly", rows: 1 + expiredOthers, ...usage, resumeAt: null }
     : { outcome: "deferred_monthly", rows: 1 + deferredOthers, ...usage, resumeAt };
@@ -2336,11 +2344,23 @@ async function claimForDispatch(
   const kind = dailyLimitClass(candidate.trigger);
   const daily = policy.enforced && kind !== "transactional" ? policy.limit : null;
   const monthly = kind === "marketing" ? await monthlyUsage.limit(getDb(), candidate.vendorId) : 0;
+  const effects: LimitEffects = { expiredBacklog: null };
   const claim = daily !== null || monthly > 0 || release?.heldSince
-    ? await claimWithinLimits(candidate, release, { daily, monthly }, monthlyUsage)
+    ? await claimWithinLimits(candidate, release, { daily, monthly }, monthlyUsage, effects)
     : (await getDb().emailDelivery.updateMany(claimDeliveryArgs(candidate, release, new Date()))).count === 1
       ? "claimed" as const
       : "claimed_elsewhere" as const;
+  if (effects.expiredBacklog) {
+    const ended = effects.expiredBacklog;
+    await writeDeliveryAuditSafely({
+      vendorId: candidate.vendorId,
+      actorLabel,
+      action: LIMIT_HOLDS.expired_monthly.action,
+      targetType: "EmailDelivery",
+      targetId: candidate.id,
+      after: { rows: ended.rows, ...(ended.limit > 0 ? { usedThisMonth: ended.used } : {}), limit: ended.limit },
+    }, LIMIT_HOLDS.expired_monthly.status);
+  }
   if (claim === "claimed") return claim;
   if (claim === "claimed_elsewhere") return { status: claim };
   const { status, action } = LIMIT_HOLDS[claim.outcome];

@@ -966,6 +966,49 @@ describe("審查修正（PR #601）", () => {
     await expect(db.customerTagAssignment.count({ where: { vendorId: t.vendor.id, tag: "第二天" } })).resolves.toBe(0);
   });
 
+  it("A22-02 recheck MAJOR-1 and MINOR-1: at the monthly e-mail limit a mixed step still runs its other actions; an e-mail-only step waits, without the 24-hour skip", async () => {
+    const t = await tenant();
+    const mixed = await rule(t);
+    await step(t, mixed.id, 60, [TAG_ACTION, EMAIL_ACTION]);
+    const mailOnly = await rule(t);
+    await step(t, mailOnly.id, 60, [EMAIL_ACTION]);
+    const lead = await registration(t);
+    await registered(t, lead);
+    const mixedRun = await db.delayedStepRun.findFirstOrThrow({ where: { vendorId: t.vendor.id, automationRuleId: mixed.id } });
+    const mailRun = await db.delayedStepRun.findFirstOrThrow({ where: { vendorId: t.vendor.id, automationRuleId: mailOnly.id } });
+    // Fixed December times, so the month's usage does not depend on today's date.
+    const anchor = new Date("2026-12-01T01:00:00.123Z");
+    await db.delayedStepRun.updateMany({ where: { vendorId: t.vendor.id }, data: { anchorAt: anchor, nextRunAt: after(anchor, 60 * MINUTE) } });
+    const plan = await db.billingPlan.create({ data: { name: `A22-02 ${randomUUID().slice(0, 8)}`, code: `a22-02-${randomUUID().slice(0, 12)}`, includedEmails: 1 } });
+    try {
+      await db.vendorSubscription.create({ data: { vendorId: t.vendor.id, planId: plan.id, startedAt: new Date("2026-11-01T00:00:00.000Z") } });
+      const usedId = `email_a22_02_${randomUUID().replaceAll("-", "")}`;
+      await db.emailDelivery.create({
+        data: {
+          id: usedId, vendorId: t.vendor.id, sourceTemplateId: "a22-02", trigger: "registration_confirmed", payloadEncryptedEnvelope: "synthetic",
+          recipientHash: "a22-02", recipientMaskedEmail: "a***@example.test", idempotencyKey: usedId, status: "sent", sentAt: new Date("2026-12-01T00:30:00.000Z"),
+        },
+      });
+
+      await expect(processDueDelayedStepRuns({ now: after(anchor, 61 * MINUTE), vendorId: t.vendor.id })).resolves.toEqual([{ runId: mixedRun.id, status: "executed", emailsQueued: 1 }]);
+      // The tag is written; its e-mail is queued and the dispatch holds it.
+      await expect(db.customerTagAssignment.count({ where: { vendorId: t.vendor.id, tag: "第二天" } })).resolves.toBe(1);
+      await expect(stepMails(t)).resolves.toHaveLength(1);
+      // The e-mail-only step was not claimed: it waits for the next check of the limit.
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, attemptCount: 0, claimedAt: null, nextRunAt: new Date("2026-12-02T00:00:00.000Z") });
+
+      // Two days late, still full: not skipped.
+      await expect(processDueDelayedStepRuns({ now: new Date("2026-12-03T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([]);
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, nextRunAt: new Date("2026-12-04T00:00:00.000Z") });
+      // A bigger plan: it runs, three days late.
+      await db.billingPlan.update({ where: { id: plan.id }, data: { includedEmails: 5 } });
+      await expect(processDueDelayedStepRuns({ now: new Date("2026-12-04T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([{ runId: mailRun.id, status: "executed", emailsQueued: 1 }]);
+    } finally {
+      await db.vendor.deleteMany({ where: { id: t.vendor.id } });
+      await db.billingPlan.delete({ where: { id: plan.id } });
+    }
+  });
+
   it("A22-02 review MINOR-2: a step that mails waits while the run's earlier step e-mail is unsent, so held mail never goes out in a burst", async () => {
     const t = await tenant();
     const r = await rule(t);
