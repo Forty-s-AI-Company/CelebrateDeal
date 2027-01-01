@@ -995,14 +995,18 @@ describe("審查修正（PR #601）", () => {
       await expect(db.customerTagAssignment.count({ where: { vendorId: t.vendor.id, tag: "第二天" } })).resolves.toBe(1);
       await expect(stepMails(t)).resolves.toHaveLength(1);
       // The e-mail-only step was not claimed: it waits for the next check of the limit.
-      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, attemptCount: 0, claimedAt: null, nextRunAt: new Date("2026-12-02T00:00:00.000Z") });
+      const firstHeld = after(anchor, 61 * MINUTE);
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, attemptCount: 0, claimedAt: null, nextRunAt: new Date("2026-12-02T00:00:00.000Z"), monthlyLimitHeldAt: firstHeld });
+      // The mixed step ran: its run holds nothing.
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mixedRun.id } })).toMatchObject({ monthlyLimitHeldAt: null });
 
       // Two days late, still full: not skipped.
       await expect(processDueDelayedStepRuns({ now: new Date("2026-12-03T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([]);
-      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, nextRunAt: new Date("2026-12-04T00:00:00.000Z") });
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, nextRunAt: new Date("2026-12-04T00:00:00.000Z"), monthlyLimitHeldAt: firstHeld });
       // A bigger plan: it runs, three days late.
       await db.billingPlan.update({ where: { id: plan.id }, data: { includedEmails: 5 } });
       await expect(processDueDelayedStepRuns({ now: new Date("2026-12-04T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([{ runId: mailRun.id, status: "executed", emailsQueued: 1 }]);
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ status: "completed", monthlyLimitHeldAt: null });
     } finally {
       await db.vendor.deleteMany({ where: { id: t.vendor.id } });
       await db.billingPlan.delete({ where: { id: plan.id } });

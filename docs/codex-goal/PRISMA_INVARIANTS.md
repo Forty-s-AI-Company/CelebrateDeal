@@ -1662,3 +1662,11 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
 - 部署順序：migration 先於程式。套用前可唯讀檢查 `SELECT code, "monthlyPriceCents", "includedStreamMinutes", "includedStorageMinutes" FROM "BillingPlan"`，確認是舊價格。套用後，還沒產生的月結依方案目前的價格與額度計算。
 - 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式不會恢復舊價格。
 - 驗證：`src/lib/billing-plan-prices-migration.db.test.ts`。
+
+## 2026-12-29 延遲步驟被每月寄信上限延後的時間（A22-02）
+
+- `20261229140000_delayed_step_run_monthly_limit_held_at`：forward-only，交易層級 `lock_timeout = 5s`。`DelayedStepRun` 新增可為 null、沒有預設值的 `monthlyLimitHeldAt TIMESTAMP(3)`，PostgreSQL 只改 catalog，不重寫資料表、不掃描；不改任何資料列。沒有新 model、索引或 constraint。
+- 語意：商家用完本月寄信上限時，只寄信的步驟被延到上限下次檢查，第一次延後時寫入這個時間（`COALESCE`，之後再延後不覆蓋）。這一步執行、被跳過或 run 換到下一步時清空；商家修改步驟而重算 `nextRunAt` 時不動它。有值時，這一步從這個時間起算超過 7 天才跳過；`NULL` 時照 24 小時規則。
+- 不變量：只在 `status = active` 的 run 上有值才有意義；完成或取消的 run 留下的值不再被讀。
+- 退版：已登記 `prisma/rollback-compatibility.json`：`compatible`。只回滾程式時，舊程式不讀這欄，被上限延後超過 24 小時的步驟會照 24 小時規則跳過。
+- 驗證：`src/lib/delayed-step-runs.db.test.ts`、`src/lib/automation-delayed-steps.db.test.ts`、`src/lib/email-monthly-limit.db.test.ts`（loopback 拋棄式 PostgreSQL，`public` 與 `wp18_ci`）；`scripts/prisma-drift-check.mjs`、`scripts/migration-order-check.mjs`。

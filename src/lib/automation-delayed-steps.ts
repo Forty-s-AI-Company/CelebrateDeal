@@ -44,7 +44,6 @@ import {
   cancelLeasedRun,
   DELAYED_STEP_LEASE_MS,
   isDelayedStepStale,
-  isHeldByEmailLimit,
   LeaseLostError,
   leaseWhere,
   previousStepWaitUntil,
@@ -377,9 +376,11 @@ async function settleRun(
         orderBy: { delayMinutes: "asc" },
         select: { delayMinutes: true },
       });
+      // A22-02: a step that ran or was skipped, or a finished run, keeps no monthly-limit hold; a step only rescheduled keeps it.
+      const hold = next && cursorDelayMinutes === lease.cursorDelayMinutes ? {} : { monthlyLimitHeldAt: null };
       const data: Prisma.DelayedStepRunUpdateManyMutationInput = next
-        ? { cursorDelayMinutes, nextRunAt: new Date(run.anchorAt.getTime() + next.delayMinutes * 60_000), claimedAt: null, attemptCount: 0 }
-        : { cursorDelayMinutes, status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0 };
+        ? { cursorDelayMinutes, nextRunAt: new Date(run.anchorAt.getTime() + next.delayMinutes * 60_000), claimedAt: null, attemptCount: 0, ...hold }
+        : { cursorDelayMinutes, status: "completed", nextRunAt: null, claimedAt: null, attemptCount: 0, ...hold };
       const updated = await tx.delayedStepRun.updateMany({ where: leaseWhere(lease), data });
       if (updated.count !== 1) throw new LeaseLostError();
     });
@@ -432,15 +433,14 @@ async function earlierStepEmailWait(
   db: Database,
   vendorId: string,
   ruleId: string,
-  run: { id: string; nextRunAt: Date | null },
+  runId: string,
   step: { id: string; actions: unknown },
-  dueAt: Date,
   now: Date,
 ) {
-  const previous = await unsentEarlierStepEmail(db, vendorId, ruleId, run.id, step.id);
+  const previous = await unsentEarlierStepEmail(db, vendorId, ruleId, runId, step.id);
   if (!previous) return null;
   if (!automationStepOnlySendsEmail(step.actions) && isLimitDeferredCode(previous.lastErrorCode)) return null;
-  return previousStepWaitUntil(previous, now, isHeldByEmailLimit(run.nextRunAt, dueAt));
+  return previousStepWaitUntil(previous, now);
 }
 
 /** Keeps the cursor and waits, without using an attempt; the rule is read FOR SHARE like settleRun does. */
@@ -505,7 +505,7 @@ export async function processClaimedAutomationRun(
 ): Promise<DelayedStepResult> {
   const run = await db.delayedStepRun.findFirst({
     where: { id: lease.id, vendorId: lease.vendorId, status: "active", automationRuleId: { not: null } },
-    select: { id: true, anchorAt: true, nextRunAt: true, automationRuleId: true, formSubmissionId: true, consultationBookingId: true, commerceOrderId: true, subjectKeyHash: true },
+    select: { id: true, anchorAt: true, monthlyLimitHeldAt: true, automationRuleId: true, formSubmissionId: true, consultationBookingId: true, commerceOrderId: true, subjectKeyHash: true },
   });
   if (!run?.automationRuleId) return { runId: lease.id, status: "claimed_elsewhere" };
   // The CHECK guarantees the customer key; without it no tag could be written.
@@ -555,7 +555,7 @@ export async function processClaimedAutomationRun(
   // The step moved later (or an earlier one was switched off): wait for it.
   if (dueAt > now) return settleRun(db, lease, settle, lease.cursorDelayMinutes, "rescheduled");
   // A22-02 recheck MINOR-1: a step the monthly limit held gets 7 days, not 24 hours.
-  if (isDelayedStepStale(dueAt, run.nextRunAt, now)) return settleRun(db, lease, settle, step.delayMinutes, "skipped_stale");
+  if (isDelayedStepStale(dueAt, run.monthlyLimitHeldAt, now)) return settleRun(db, lease, settle, step.delayMinutes, "skipped_stale");
   if (!parseAutomationRule({ id: rule.id, condition: step.condition, actions: step.actions })) {
     // Stored outside the current schema: retrying cannot fix it.
     reportDelayedStepFailure(new Error("Stored automation step does not parse."), "automation_step_invalid", "skipped");
@@ -575,7 +575,7 @@ export async function processClaimedAutomationRun(
   // a burst. Steps without an e-mail do not wait. Recheck MAJOR-1: a mixed
   // step (LINE, tags, vouchers with an e-mail) does not wait for an e-mail a
   // limit holds: its other actions run, and the dispatch holds its e-mail.
-  const waitUntil = plannedEmails > 0 ? await earlierStepEmailWait(db, lease.vendorId, rule.id, run, step, dueAt, now) : null;
+  const waitUntil = plannedEmails > 0 ? await earlierStepEmailWait(db, lease.vendorId, rule.id, run.id, step, now) : null;
   if (waitUntil) return waitForEarlierStepEmail(db, lease, rule.id, waitUntil);
   if (plannedEmails > emailRoom) return releaseLease(db, lease, "waiting_capacity");
 
@@ -675,6 +675,7 @@ export async function skipStaleAutomationSteps(db: Database, now: Date, vendorId
       )
       UPDATE "DelayedStepRun" AS r
       SET "cursorDelayMinutes" = due."nextDelay",
+          "monthlyLimitHeldAt" = NULL,
           "nextRunAt" = COALESCE(
             r."anchorAt" + make_interval(mins => (
               SELECT MIN(s."delayMinutes") FROM "AutomationRuleStep" s

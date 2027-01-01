@@ -455,11 +455,7 @@ export function utcMonthWindow(now: Date) {
   return { start, end: new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1)) };
 }
 
-/**
- * When mail the monthly limit holds is looked at again: the next UTC day, so
- * never later than the start of a new month. Always a whole UTC hour: a
- * delayed step the limit holds is told apart by it (isHeldByEmailLimit).
- */
+/** When mail the monthly limit holds is looked at again: the next UTC day, so never later than the start of a new month. */
 export function nextMonthlyLimitCheck(now: Date) {
   return new Date((Math.floor(now.getTime() / DAY_MS) + 1) * DAY_MS);
 }

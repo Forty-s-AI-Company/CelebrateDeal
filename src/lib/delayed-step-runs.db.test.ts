@@ -823,26 +823,31 @@ describe("worker", () => {
       expect(await deliveriesOf(full.vendor.id)).toHaveLength(0);
       // Its runs were not claimed: no attempt used, the step waits for the next check of the limit (recheck MINOR-1).
       expect(results.filter((result) => before.some((row) => row.id === result.runId))).toEqual([]);
-      expect((await runsOf(full.vendor.id)).map((row) => [row.cursorDelayMinutes, row.attemptCount, row.claimedAt, row.nextRunAt]))
-        .toEqual(before.map(() => [-1, 0, null, new Date("2026-12-02T00:00:00.000Z")]));
+      expect((await runsOf(full.vendor.id)).map((row) => [row.cursorDelayMinutes, row.attemptCount, row.claimedAt, row.nextRunAt, row.monthlyLimitHeldAt]))
+        .toEqual(before.map(() => [-1, 0, null, new Date("2026-12-02T00:00:00.000Z"), now]));
     } finally {
       await limit.cleanUp();
     }
   });
 
   it("holds a step of a vendor at its monthly limit without the 24-hour skip, and goes on after an upgrade (A22-02 recheck MINOR-1)", async () => {
-    const { t, run } = await enrolled([{ delayMinutes: 60 }, { delayMinutes: 20 * 1_440 }]);
+    const { t, seq, run } = await enrolled([{ delayMinutes: 60 }, { delayMinutes: 20 * 1_440 }]);
     const limit = await monthlyLimit(t, 1);
+    const firstHeld = at(HOUR + 60_000);
     try {
-      await expect(processDueDelayedStepRuns({ now: at(HOUR + 60_000), vendorId: t.vendor.id })).resolves.toEqual([]);
-      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: -1, attemptCount: 0, claimedAt: null, nextRunAt: new Date("2026-12-02T00:00:00.000Z") })]);
-      // Two days late and still full: not skipped, not sent, looked at again the next day.
+      await expect(processDueDelayedStepRuns({ now: firstHeld, vendorId: t.vendor.id })).resolves.toEqual([]);
+      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: -1, attemptCount: 0, claimedAt: null, nextRunAt: new Date("2026-12-02T00:00:00.000Z"), monthlyLimitHeldAt: firstHeld })]);
+      // Two days late and still full: not skipped, not sent, looked at again the next day; the first hold stays.
       await expect(processDueDelayedStepRuns({ now: new Date("2026-12-03T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([]);
-      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: -1, attemptCount: 0, nextRunAt: new Date("2026-12-04T00:00:00.000Z") })]);
-      // A bigger plan: the step goes out, three days late.
+      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: -1, attemptCount: 0, nextRunAt: new Date("2026-12-04T00:00:00.000Z"), monthlyLimitHeldAt: firstHeld })]);
+      // The merchant saves the steps: the run's time is recomputed, the hold is kept.
+      await rescheduleActiveRunsForSequence(db, { vendorId: t.vendor.id, emailSequenceId: seq.id, now: new Date("2026-12-03T06:00:00.000Z") });
+      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ nextRunAt: at(HOUR), monthlyLimitHeldAt: firstHeld })]);
+      // A bigger plan: the step goes out, three days late, and the next step starts without a hold.
       await db.billingPlan.update({ where: { id: limit.plan.id }, data: { includedEmails: 5 } });
       await expect(processDueDelayedStepRuns({ now: new Date("2026-12-04T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "queued" }]);
       expect(await deliveriesOf(t.vendor.id)).toHaveLength(1);
+      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: 60, nextRunAt: at(20 * DAY), monthlyLimitHeldAt: null })]);
     } finally {
       await limit.cleanUp();
     }
@@ -853,12 +858,12 @@ describe("worker", () => {
     const limit = await monthlyLimit(t, 1);
     try {
       await processDueDelayedStepRuns({ now: at(HOUR + 60_000), vendorId: t.vendor.id });
-      // 6 days 22 hours after it came due: still held.
+      // 6 days 22 hours after it was first held: still held.
       await processDueDelayedStepRuns({ now: new Date("2026-12-08T00:01:00.000Z"), vendorId: t.vendor.id });
-      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: -1, nextRunAt: new Date("2026-12-09T00:00:00.000Z") })]);
-      // More than 7 days: skipped like any step more than a day late; the next one keeps its time.
+      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: -1, nextRunAt: new Date("2026-12-09T00:00:00.000Z"), monthlyLimitHeldAt: at(HOUR + 60_000) })]);
+      // More than 7 days: skipped like any step more than a day late; the next one keeps its time and has no hold.
       await processDueDelayedStepRuns({ now: new Date("2026-12-09T00:01:00.000Z"), vendorId: t.vendor.id });
-      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: 60, attemptCount: 0, nextRunAt: at(20 * DAY) })]);
+      expect(await runsOf(t.vendor.id)).toEqual([expect.objectContaining({ cursorDelayMinutes: 60, attemptCount: 0, nextRunAt: at(20 * DAY), monthlyLimitHeldAt: null })]);
       expect(await deliveriesOf(t.vendor.id)).toHaveLength(0);
     } finally {
       await limit.cleanUp();
