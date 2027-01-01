@@ -66,7 +66,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     await share(t, { day: "2026-07-10", amountCents: 90_000, membershipId: t.teacher.id, role: "content_owner" });
     await expect(earnings(t, {}, t.teacher.vendorMemberId)).resolves.toEqual({
       totals: { pendingConfirmationCents: 0, payableCents: 0, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 0, paidCents: 0, lifetimeCents: 0 },
-      minimumPayoutCents: 50_000, items: [], page: 1, pageSize: 20, itemCount: 0, pageCount: 1,
+      minimumPayoutCents: 50_000, unpaidTeamCount: 0, items: [], page: 1, pageSize: 20, itemCount: 0, pageCount: 1,
     });
   });
 
@@ -141,6 +141,22 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     expect(result.totals).toEqual({ pendingConfirmationCents: 0, payableCents: 0, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 30_000, paidCents: 0, lifetimeCents: 30_000 });
     expect(result.totals.lifetimeCents).toBe(await ledgerTotal(t));
     expect(statuses(result)).toEqual(["refunded", "void", "paid_by_merchant"]);
+  });
+
+  it("applies the minimum to each team on its own, and counts the teams with unpaid months (A23)", async () => {
+    const t = await createCourseTenant(db, {});
+    const secondTeam = await db.salesTeam.create({ data: { vendorId: t.vendor.id, name: "合成第二團隊", slug: `a23-second-${randomUUID()}` } });
+    const second = await db.teamMembership.create({ data: { vendorId: t.vendor.id, teamId: secondTeam.id, vendorMemberId: t.student.vendorMemberId } });
+    await share(t, { day: "2026-07-10", amountCents: 60_000 });
+    await share(t, { day: "2026-07-11", amountCents: 20_000, membershipId: second.id });
+    await lockedMonth(t, JULY);
+    await payout(t, JULY, 60_000);
+    await payout(t, JULY, 20_000, { membershipId: second.id });
+    const result = await earnings(t);
+    // NT$800 in all, but the second team's NT$200 waits for that team's own NT$500.
+    expect(result.totals).toMatchObject({ payableCents: 60_000, accumulatingCents: 20_000, lifetimeCents: 80_000 });
+    expect(result.unpaidTeamCount).toBe(2);
+    expect(statuses(result)).toEqual(["accumulating", "payable"]);
   });
 
   it("covers all of the member's memberships and nobody else, page by page", async () => {

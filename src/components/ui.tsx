@@ -28,12 +28,15 @@ export function PageHeader({
 export function Card({
   children,
   className,
+  id,
 }: {
   children: React.ReactNode;
   className?: string;
+  /** In-page anchor, e.g. one settlement month that another page links to. */
+  id?: string;
 }) {
   // 2026-12 設計系統：16px 圓角、極淡陰影。保留 clsx（不用 twMerge），呼叫端既有的覆寫 class 行為不變。
-  return <section className={clsx("rounded-2xl border border-border bg-white p-5 shadow-xs", className)}>{children}</section>;
+  return <section id={id} className={clsx("rounded-2xl border border-border bg-white p-5 shadow-xs", className)}>{children}</section>;
 }
 
 export function ButtonLink({

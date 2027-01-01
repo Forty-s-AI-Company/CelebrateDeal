@@ -17,7 +17,7 @@ const item: CourseEarningItem = {
   shareBps: 1_250, amountCents: 125_000, refundedCents: 0, currency: "TWD", status: "payable",
 };
 const earnings = (override: Partial<CourseEarnings> = {}): CourseEarnings => ({
-  totals, minimumPayoutCents: 50_000, items: [item], page: 1, pageSize: 20, itemCount: 1, pageCount: 1, ...override,
+  totals, minimumPayoutCents: 50_000, unpaidTeamCount: 1, items: [item], page: 1, pageSize: 20, itemCount: 1, pageCount: 1, ...override,
 });
 const render = (value: CourseEarnings) => renderToStaticMarkup(<CourseEarningsView earnings={value} basePath="/course-earnings" />);
 
@@ -63,6 +63,15 @@ describe("course earnings card and detail (A22-07)", () => {
     expect(total(refunding, "累積中")).toBe("累積中 NT$600 扣掉退款後滿 NT$500 匯款");
     expect(refunding).not.toContain("等待爭議結果</p>");
     expect(total(withTotals({ accumulatingCents: -60_000 }), "累積中")).toBe("累積中 -NT$600 之後的分潤會先扣回 NT$600");
+  });
+
+  it("says the minimum is per team when more than one team holds unpaid months (A23)", () => {
+    // 600 payable in one team and 200 accumulating in another: the 200 waits for its own team's minimum.
+    const twoTeams = render(earnings({ totals: { ...totals, payableCents: 60_000, accumulatingCents: 20_000 }, unpaidTeamCount: 2 }));
+    expect(total(twoTeams, "累積中")).toBe("累積中 NT$200 每個團隊分開累積，各滿 NT$500 匯款");
+    // Two teams under the minimum can add up to more than it without anything being refunded.
+    expect(total(render(earnings({ totals: { ...totals, accumulatingCents: 60_000 }, unpaidTeamCount: 2 })), "累積中")).toBe("累積中 NT$600 每個團隊分開累積，各滿 NT$500 匯款");
+    expect(total(render(earnings({ totals: { ...totals, accumulatingCents: -60_000 }, unpaidTeamCount: 2 })), "累積中")).toBe("累積中 -NT$600 之後的分潤會先扣回 NT$600");
   });
 
   it("shows money held for a dispute in its own card, only when there is some", () => {

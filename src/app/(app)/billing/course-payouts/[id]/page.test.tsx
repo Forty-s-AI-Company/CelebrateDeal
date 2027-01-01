@@ -101,6 +101,28 @@ describe("/billing/course-payouts/[id]", () => {
     expect(html).toContain("manual-reference-2026-07");
     expect(html).toContain("金額一致");
     expect(html).not.toContain("<form");
+    expect(html).toContain("銷售總額扣掉金流手續費和退款，只供參考");
+    // A student's row is paid by the platform; the note about the merchant payout is for the teacher's row.
+    expect(html).not.toContain("還沒扣金流手續費");
+    expect(html).not.toContain("/billing/settlements");
+  });
+
+  it("tells the merchant that a teacher's share is before the payment fee and links to the month's settlement (A23)", async () => {
+    mocks.payoutFindFirst.mockResolvedValue({
+      ...payout, recipientRole: "content_owner", payer: "settlement", status: "pending", outcomeReference: null, paidAt: null,
+      commissionAmountCents: 9_000, finalAmountCents: 9_000,
+    });
+    mocks.allocationFindMany.mockResolvedValue([]);
+
+    const html = renderToStaticMarkup(await MerchantCoursePayoutDetailPage({ params: Promise.resolve({ id: "payout-current" }) }));
+
+    expect(html).toContain("隨商家月結撥款");
+    expect(html).toContain("這是講師分到的金額，還沒扣金流手續費。商家實際收到的撥款是整月銷售額扣掉金流手續費和學生分潤");
+    expect(html).toContain('href="/billing/settlements#settlement-2026-07"');
+    expect(html).toContain("2026-07 月結");
+    // The amounts stay what the payout row says.
+    expect(html).toContain("NT$90");
+    expect(html).toContain("金額一致");
   });
 
   it("does not query allocations for an invalid payout month", async () => {

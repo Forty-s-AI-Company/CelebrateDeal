@@ -57,6 +57,11 @@ export type CourseEarnings = {
     lifetimeCents: number;
   };
   minimumPayoutCents: number;
+  /**
+   * Team memberships that still have locked, unpaid months. The minimum applies to each of them on its own
+   * (readPromoterBalances), so with two a member can see money payable and money accumulating at once.
+   */
+  unpaidTeamCount: number;
   items: CourseEarningItem[];
   page: number;
   pageSize: number;
@@ -134,6 +139,7 @@ export async function readCourseEarnings(
       lifetimeCents: pendingConfirmationCents + payableCents + accumulatingCents + disputeHeldCents + paidByMerchantCents + paidCents,
     },
     minimumPayoutCents: COURSE_PROMOTER_MIN_PAYOUT_CENTS,
+    unpaidTeamCount: balances.length,
     items: allocations.map((allocation) => {
       const month = accrualMonthOf(allocation);
       return {

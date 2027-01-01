@@ -50,11 +50,13 @@ function Detail({ label, children }: { label: string; children: React.ReactNode 
 }
 
 export function CourseEarningsView({ earnings, basePath }: { earnings: CourseEarnings; basePath: string }) {
-  const { totals, items, page, pageCount, minimumPayoutCents } = earnings;
+  const { totals, items, page, pageCount, minimumPayoutCents, unpaidTeamCount } = earnings;
   const { accumulatingCents: accumulating, disputeHeldCents: held } = totals;
   const offsetHint = (cents: number) => `之後的分潤會先扣回 ${money(-cents)}`;
-  // At or above the minimum it still accumulates when a refund that is not confirmed yet takes it below.
+  // The minimum applies to each team on its own, so with two teams this total is not what is compared with it.
+  // With one, at or above the minimum it still accumulates when a refund that is not confirmed yet takes it below.
   const accumulatingHint = accumulating === 0 ? undefined : accumulating < 0 ? offsetHint(accumulating)
+    : unpaidTeamCount > 1 ? `每個團隊分開累積，各滿 ${money(minimumPayoutCents)} 匯款`
     : `${accumulating < minimumPayoutCents ? "" : "扣掉退款後"}滿 ${money(minimumPayoutCents)} 匯款`;
   return (
     <>

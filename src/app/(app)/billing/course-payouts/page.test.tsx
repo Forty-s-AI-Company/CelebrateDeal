@@ -55,14 +55,13 @@ describe("/billing/course-payouts", () => {
     });
   });
 
-  it("renders gross, net, payable and a tenant-owned ledger link without mutation controls", async () => {
+  it("renders gross, payable and a tenant-owned ledger link without mutation controls", async () => {
     const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
 
     expect(html).toContain("課程推廣者 F");
+    expect(html).toContain("學生");
     expect(html).toContain("銷售總額");
-    expect(html).toContain("參考淨額");
     expect(html).toContain("$100");
-    expect(html).toContain("$86");
     expect(html).toContain("$4");
     expect(html).toContain('href="/billing/course-payouts/payout-current"');
     expect(html).toContain("由平台付款");
@@ -70,6 +69,24 @@ describe("/billing/course-payouts", () => {
     expect(html).not.toContain("記錄已付款");
     expect(html).not.toContain("記錄作廢");
     expect(html).not.toContain("<form");
+  });
+
+  it("fits the key columns on a desktop without sideways scrolling and stacks each row as a card on a phone (A23)", async () => {
+    const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
+    const headers = [...html.matchAll(/<th[^>]*>([^<]*)<\/th>/gu)].map((match) => match[1]);
+
+    expect(headers).toEqual(["月份", "收款人", "銷售總額", "分潤金額", "狀態", "明細"]);
+    expect(html).not.toMatch(/min-w-\[/u);
+    expect(html).not.toContain("overflow-x-auto");
+    expect(html).toContain("lg:table-header-group");
+    expect(html).toMatch(/<th class="hidden[^"]*xl:table-cell">銷售總額<\/th>/u);
+    // The reference net moved to the detail page, where it is explained.
+    expect(html).not.toContain("參考淨額");
+    // On a phone each row says what its month and gross figures are.
+    expect(html).toContain("lg:hidden\">月份</span>");
+    expect(html).toContain("lg:hidden\">銷售總額</span>");
+    expect(html).toContain("講師分潤還沒扣金流手續費");
+    expect(html).toContain('href="/billing/settlements"');
   });
 
   it("says who pays each share, and never calls a teacher's or a merchant-paid share pending or paid (A22-06)", async () => {
