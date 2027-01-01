@@ -8,7 +8,7 @@ import { statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 
-const MINIMUM = `NT$${COURSE_PROMOTER_MIN_PAYOUT_CENTS / 100}`;
+const MINIMUM = formatCurrency(COURSE_PROMOTER_MIN_PAYOUT_CENTS);
 const RECORDED_ROWS_SHOWN = 100;
 
 const errorMessages: Record<string, string> = {
