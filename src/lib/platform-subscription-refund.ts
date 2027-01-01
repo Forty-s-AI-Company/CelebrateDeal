@@ -1,6 +1,6 @@
 import type { PaymentTransaction, Prisma } from "@prisma/client";
 import { platformPaymentWorkItemMarker } from "@/lib/platform-payment-work-items";
-import { applyDuePlanChange, cancelScheduledPlan } from "@/lib/scheduled-plan-change";
+import { applyDuePlanChange, cancelScheduledPlan, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
 
 type ProjectionCheckDb = Pick<Prisma.TransactionClient, "vendorSubscription" | "refundRecord">;
 type RefundedPayment = Pick<PaymentTransaction, "id" | "vendorId" | "paymentMode" | "status" | "grossAmountCents" | "refundedAmountCents" | "metadata">;
@@ -42,13 +42,17 @@ async function loadProjectableSubscription(
 
 /** All callers own the enclosing Serializable payment/refund transaction.
  * Provider metadata never selects a subscription: this is the persisted native
- * checkout metadata on the already validated payment row. */
-export async function applyPlatformSubscriptionRefundProjection(db: Prisma.TransactionClient, payment: RefundedPayment, occurredAt: Date) {
+ * checkout metadata on the already validated payment row.
+ * `alerts` (A22-03) receives what the caller alerts after its commit
+ * (alertDuePlanResult): money of a cancelled scheduled plan, a plan off sale. */
+export async function applyPlatformSubscriptionRefundProjection(db: Prisma.TransactionClient, payment: RefundedPayment, occurredAt: Date, alerts?: PlanScheduleAlert[]) {
   const target = platformSubscriptionRefundTarget(payment);
   if (!target) return null;
   if (payment.status !== "refunded") return null;
   // A22-03: a cheaper plan whose month has begun is no longer this payment's.
-  const { state } = await applyDuePlanChange(db, { vendorId: payment.vendorId, asOf: occurredAt });
+  const due = await applyDuePlanChange(db, { vendorId: payment.vendorId, asOf: occurredAt });
+  const { state } = due;
+  if (due.outcome !== "none") alerts?.push(due);
   const { subscription, planId } = await loadProjectableSubscription(db, payment, target, {
     refundedAmountCents: payment.refundedAmountCents,
     extraProcessedRefundCents: 0,
@@ -64,7 +68,8 @@ export async function applyPlatformSubscriptionRefundProjection(db: Prisma.Trans
   const remaining = await db.vendorSubscription.findFirst({ where: { vendorId: payment.vendorId, status: "active" }, select: { id: true } });
   if (remaining) return updated;
   // The change was from this plan; it must not bring the merchant a plan later (A22-03).
-  await cancelScheduledPlan(db, { state: { active: [], scheduled: state.scheduled.filter((scheduled) => scheduled.id !== subscription.id) }, reason: "current_plan_refunded", at: occurredAt });
+  const workItems = await cancelScheduledPlan(db, { state: { active: [], scheduled: state.scheduled.filter((scheduled) => scheduled.id !== subscription.id) }, reason: "current_plan_refunded", at: occurredAt });
+  if (workItems.length > 0) alerts?.push({ outcome: "none", workItems });
   await db.vendorUsageLimit.upsert({
     where: { vendorId: payment.vendorId },
     create: { vendorId: payment.vendorId, billingPlanId: planId, entitlementStatus: "revoked", resetAt: new Date(Date.UTC(occurredAt.getUTCFullYear(), occurredAt.getUTCMonth() + 1, 1)) },

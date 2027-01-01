@@ -58,7 +58,7 @@ function setNow(iso: string) {
   runtime.mfaVerifiedAt = new Date(iso);
 }
 
-beforeEach(() => { runtime.csrfValid = true; runtime.actor = null; });
+beforeEach(() => { runtime.csrfValid = true; runtime.actor = null; monitoring.captureOperationalError.mockClear(); });
 afterEach(() => { vi.useRealTimers(); });
 
 const vendorIds: string[] = [];
@@ -153,6 +153,8 @@ const NOTHING = { applied: 0, notApplied: 0, failed: 0, left: 0 };
 const plansOf = (t: Tenant, status: string) => db.vendorSubscription.findMany({ where: { vendorId: t.id, status }, orderBy: { startedAt: "asc" } });
 const audits = async (t: Tenant, action: string) => (await db.auditLog.findMany({ where: { vendorId: t.id, action }, orderBy: { createdAt: "asc" } }));
 const AUGUST_1 = new Date("2026-08-01T00:00:00.000Z");
+/** The alert platform finance gets for money that has to go back. */
+const financeAlerted = () => expect(monitoring.captureOperationalError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({ operation: "plan_superseded_payment" }), expect.anything());
 
 /** Pro since 10 June, now at the end of July. */
 async function proMerchant() {
@@ -260,7 +262,9 @@ describe("choosing a cheaper plan", { timeout: 60_000 }, () => {
     const { t, starter } = await proMerchant();
     await downgrade(starter);
     setNow("2026-08-01T00:01:00.000Z");
-    await cancelDowngrade();
+    // Before the scheduler ran, the page still showed the button: say why nothing was taken back.
+    await expect(cancelDowngrade()).resolves.toBe("/billing/plans?status=plan_started");
+    await expect(cancelDowngrade()).resolves.toBe("/billing/plans");
     await expect(plansOf(t, "active")).resolves.toEqual([expect.objectContaining({ planId: starter.id, startedAt: AUGUST_1 })]);
     await expect(audits(t, "cancel_scheduled_plan_change")).resolves.toEqual([]);
   });
@@ -281,6 +285,19 @@ describe("choosing a cheaper plan", { timeout: 60_000 }, () => {
 });
 
 describe("what the cheaper plan is compared with", { timeout: 60_000 }, () => {
+  it("treats a free plan as cheaper: it starts next month and the month before is still billed", async () => {
+    const { t, pro } = await proMerchant();
+    const free = await plan("Free", 0);
+    // An older page posts it to the checkout.
+    await expect(choose(free)).resolves.toBe("/billing/plans?error=confirm_price");
+    await expect(downgrade(free)).resolves.toBe("/billing/plans");
+    await expect(plansOf(t, "active")).resolves.toEqual([expect.objectContaining({ planId: pro.id })]);
+    await runJob(t, "2026-08-06T00:00:00.000Z");
+    await runJob(t, "2026-09-06T00:00:00.000Z");
+    await expect(plansOf(t, "active")).resolves.toEqual([expect.objectContaining({ planId: free.id, startedAt: AUGUST_1 })]);
+    await expect(invoices(t)).resolves.toEqual([fee("2026-07", PRO)]);
+  });
+
   it("starts a normal checkout for the same price, a dearer plan, without a plan, and on the closed-beta plan", async () => {
     const { t, starter } = await proMerchant();
     const samePrice = await plan("Same price", PRO);
@@ -498,11 +515,45 @@ describe("the referrer of a merchant that takes a cheaper plan", { timeout: 60_0
     const cheaper = await checkout(t, starter, "2026-07-31T08:00:00.000Z");
     setNow("2026-07-31T09:00:00.000Z");
     await pay(t, cheaper, "2026-07-31T09:00:00.000Z");
+    // Nothing is earned while it may still be taken back.
+    await expect(commissions(t)).resolves.toEqual([{ kind: "first_payment", serviceMonthKey: "2026-06", grossAmountCents: PRO }]);
     await runJob(t, "2026-08-06T00:00:00.000Z");
     await payInvoice(t, "2026-07", "2026-08-07T00:00:00.000Z");
     await expect(commissions(t)).resolves.toEqual([
       { kind: "first_payment", serviceMonthKey: "2026-06", grossAmountCents: PRO },
       { kind: "renewal", serviceMonthKey: "2026-07", grossAmountCents: PRO },
+      { kind: "plan_change", serviceMonthKey: "2026-08", grossAmountCents: STARTER },
+    ]);
+  });
+
+  it("earns the renewal of the month an older checkout paid for when its change was taken back and refunded", async () => {
+    const { t, starter } = await referredPro();
+    const cheaper = await checkout(t, starter, "2026-07-31T08:00:00.000Z");
+    setNow("2026-07-31T09:00:00.000Z");
+    await pay(t, cheaper, "2026-07-31T09:00:00.000Z");
+    await cancelDowngrade();
+    setNow("2026-08-03T00:00:00.000Z");
+    await notify(t, cheaper, { eventType: "refunded", refundAmountCents: STARTER });
+    await runJob(t, "2026-08-06T00:00:00.000Z");
+    await payInvoice(t, "2026-07", "2026-08-07T00:00:00.000Z");
+    await runJob(t, "2026-09-06T00:00:00.000Z");
+    await payInvoice(t, "2026-08", "2026-09-07T00:00:00.000Z");
+    await expect(commissions(t)).resolves.toEqual([
+      { kind: "first_payment", serviceMonthKey: "2026-06", grossAmountCents: PRO },
+      { kind: "renewal", serviceMonthKey: "2026-07", grossAmountCents: PRO },
+      { kind: "renewal", serviceMonthKey: "2026-08", grossAmountCents: PRO },
+    ]);
+  });
+
+  it("earns on an older checkout when its change starts, for the month it paid for", async () => {
+    const { t, starter } = await referredPro();
+    const cheaper = await checkout(t, starter, "2026-07-31T08:00:00.000Z");
+    setNow("2026-07-31T09:00:00.000Z");
+    await pay(t, cheaper, "2026-07-31T09:00:00.000Z");
+    await start(t, "2026-08-01T00:05:00.000Z");
+    // The month it paid for is August, although it was paid in July.
+    await expect(commissions(t)).resolves.toEqual([
+      { kind: "first_payment", serviceMonthKey: "2026-06", grossAmountCents: PRO },
       { kind: "plan_change", serviceMonthKey: "2026-08", grossAmountCents: STARTER },
     ]);
   });
@@ -546,6 +597,7 @@ describe("a checkout of a cheaper plan that an earlier version started", { timeo
       await start(t, "2026-08-01T00:10:00.000Z");
     }
     await expect(openPlanSupersededPayments(db, t.id)).resolves.toEqual([expect.objectContaining({ id: cheaper.payment.id })]);
+    financeAlerted();
     await start(t, "2026-08-02T00:00:00.000Z");
     await expect(subscriptionOf(cheaper.subscription.id)).resolves.toMatchObject({ status: "schedule_cancelled" });
 
@@ -554,6 +606,33 @@ describe("a checkout of a cheaper plan that an earlier version started", { timeo
     await notify(t, cheaper, { eventType: "refunded", refundAmountCents: STARTER });
     await expect(limits(t)).resolves.toMatchObject({ billingPlanId: before.billingPlanId, entitlementStatus: before.entitlementStatus });
     await expect(openPlanSupersededPayments(db, t.id)).resolves.toEqual([]);
+  });
+
+  it("decides by the price of the checkout: an upgrade whose plan got cheaper since starts at once", async () => {
+    const { t, pro } = await proMerchant();
+    const business = await plan("Business", PRO + 100_000);
+    const upgrade = await checkout(t, business, "2026-07-20T00:00:00.000Z");
+    await db.billingPlan.update({ where: { id: business.id }, data: { monthlyPriceCents: PRO - 100_000 } });
+    await pay(t, upgrade, "2026-07-31T09:00:00.000Z");
+    await expect(subscriptionOf(upgrade.subscription.id)).resolves.toMatchObject({ status: "active" });
+    await expect(plansOf(t, "active")).resolves.toEqual([expect.objectContaining({ planId: business.id })]);
+    expect(pro.id).not.toBe(business.id);
+  });
+
+  it("decides by the price of the checkout: a cheaper plan whose price rose since still waits", async () => {
+    const { t, starter } = await proMerchant();
+    const cheaper = await checkout(t, starter, "2026-07-20T00:00:00.000Z");
+    await db.billingPlan.update({ where: { id: starter.id }, data: { monthlyPriceCents: PRO + 100_000 } });
+    await pay(t, cheaper, "2026-07-31T09:00:00.000Z");
+    await expect(subscriptionOf(cheaper.subscription.id)).resolves.toMatchObject({ status: "scheduled", startedAt: AUGUST_1 });
+  });
+
+  it("stores the current plan's price on a new checkout", async () => {
+    const { t, pro } = await proMerchant();
+    const business = await plan("Business", PRO + 100_000);
+    await choose(business);
+    const { payment } = await startedCheckout(t, business);
+    expect(payment.metadata).toMatchObject({ currentPlanMonthlyPriceCents: pro.monthlyPriceCents });
   });
 
   it("starts at once with its own month when the notice arrives after that month began", async () => {

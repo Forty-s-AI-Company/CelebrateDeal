@@ -25,7 +25,7 @@ import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 import { openPlanSupersededPayments } from "@/lib/platform-payment-work-items";
 import { isPlanDowngrade, nextPlanMonthStart } from "@/lib/plan-downgrade";
 import { SCHEDULED_PLAN_STATUS } from "@/lib/scheduled-plan-change";
-import { CheaperPlanForm, ScheduledPlanNotice } from "./scheduled-plan";
+import { CheaperPlanForm, PlanStartedNotice, ScheduledPlanNotice } from "./scheduled-plan";
 
 function formatPlanCurrency(cents: number) {
   return formatCurrency(cents);
@@ -306,6 +306,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
           方案已更新，新的月費與額度會套用到既有月結流程。
         </p>
       ) : null}
+      <PlanStartedNotice status={status} />
       {status === "current" ? (
         <p role="status" className="mb-4 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-800">
           這已經是目前方案，沒有建立重複訂閱。

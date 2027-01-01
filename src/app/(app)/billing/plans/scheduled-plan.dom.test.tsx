@@ -28,7 +28,7 @@ async function press(name: string) {
   await act(async () => button!.click());
 }
 
-const startsAt = new Date("2027-01-01T00:00:00.000Z");
+const startsAt = new Date("2099-01-01T00:00:00.000Z");
 const starter = { id: "plan-starter", name: "Starter", monthlyPriceCents: 298_000, includedStreamMinutes: 18_000 };
 
 describe("CheaperPlanForm", () => {
@@ -36,7 +36,7 @@ describe("CheaperPlanForm", () => {
     await mount(<CheaperPlanForm csrfToken="csrf" plan={starter} currentPlanName="Team / Pro" startsAt={startsAt} />);
     await press("變更方案");
     expect(dialog()!.querySelector("h2")!.textContent).toBe("1 月 1 日起改成 Starter");
-    expect(dialog()!.querySelector("p")!.textContent).toBe("這個月照 Team / Pro 收費和使用。\n下個月起每月 NT$2,980，觀看時數改為 300 小時。");
+    expect(dialog()!.querySelector("p")!.textContent).toBe("12 月照 Team / Pro 收費和使用。\n下個月起每月 NT$2,980，觀看時數改為 300 小時。");
     expect(Array.from(dialog()!.querySelectorAll("button"), (button) => button.textContent)).toEqual(["取消", "確認更換"]);
     await press("取消");
     expect(dialog()).toBeNull();
@@ -46,7 +46,7 @@ describe("CheaperPlanForm", () => {
     await press("確認更換");
     expect(actions.scheduleCheaperPlanAction).toHaveBeenCalledOnce();
     expect(Object.fromEntries(actions.scheduleCheaperPlanAction.mock.calls[0]![0])).toEqual({
-      _csrf: "csrf", planId: "plan-starter", shownMonthlyPriceCents: "298000", shownStartsAt: "2027-01-01T00:00:00.000Z",
+      _csrf: "csrf", planId: "plan-starter", shownMonthlyPriceCents: "298000", shownStartsAt: "2099-01-01T00:00:00.000Z",
     });
   });
 

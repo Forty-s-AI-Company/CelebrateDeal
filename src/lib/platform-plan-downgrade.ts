@@ -115,6 +115,8 @@ export async function cancelPlanDowngrade(formData: FormData): Promise<string> {
     const now = new Date();
     const due = await applyDuePlanChange(tx, { vendorId, asOf: now });
     const workItems = await cancelScheduledPlan(tx, { state: due.state, reason: "kept_current_plan", at: now, actor });
-    return { path: PLANS_PATH, due: { outcome: due.outcome, workItems: [...due.workItems, ...workItems] } };
+    // The page still offered it, but the month had begun and the plan started just now.
+    const path = due.outcome === "applied" && due.state.scheduled.length === 0 ? `${PLANS_PATH}?status=plan_started` : PLANS_PATH;
+    return { path, due: { outcome: due.outcome, workItems: [...due.workItems, ...workItems] } };
   });
 }

@@ -75,7 +75,7 @@ import {
 import { reconcileElectronicInvoiceAfterPayment } from "@/lib/taiwan-electronic-invoice";
 import { applyPostRefundAfterCommit, applyPostRefundInTransaction, type PostRefundCommerceOrderRefund } from "@/lib/payment-post-refund";
 import { resolveWebhookPaymentAmounts } from "@/lib/payment-gateway-fee";
-import { SCHEDULED_PLAN_STATUS } from "@/lib/scheduled-plan-change";
+import { alertDuePlanResult, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
 import { utcMonthKey } from "@/lib/settlement-month-scope";
 import { refundSettlementMonthKey, settlementMonthOfBookedPayment } from "@/lib/settlement-period";
 import { isTransientTransactionConflict, withSerializableRetry } from "@/lib/serializable-retry";
@@ -763,8 +763,9 @@ async function accruePlatformReferralRenewalFromTrustedTransaction(
 /**
  * A21-10: commission for a referred vendor's later plan purchase. Only a
  * server-created plan checkout whose subscription this payment has just
- * activated for this vendor qualifies, or which it paid the next month of
- * (A22-03); the plan's start is the month that was paid for.
+ * activated for this vendor qualifies; the plan's start is the month that was
+ * paid for. A payment that only scheduled its plan for next month earns when
+ * the plan starts (A22-03, scheduled-plan-change.ts).
  */
 async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   db: Parameters<typeof accruePlatformReferralPlanChangeCommission>[0],
@@ -783,7 +784,7 @@ async function accruePlatformReferralPlanChangeFromTrustedTransaction(
   const { activatedSubscription: subscription, transaction } = input;
   if (!input.currentTransactionExists || transaction.paymentMode !== "platform") return null;
   if (billingPurposeFromMetadata(input.trustedMetadata) !== "platform_subscription_checkout") return null;
-  if (!subscription || subscription.vendorId !== input.vendorId || !["active", SCHEDULED_PLAN_STATUS].includes(subscription.status)) return null;
+  if (!subscription || subscription.vendorId !== input.vendorId || subscription.status !== "active") return null;
   return accruePlatformReferralPlanChangeCommission(db, {
     serviceMonthKey: utcMonthKey(subscription.startedAt),
     vendorId: input.vendorId,
@@ -1325,6 +1326,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   let oversoldNewlyRecorded: OversoldRecording | null = null;
   // A21-02: the platform finance work items this attempt recorded for the first time.
   let workItems: (PlatformPaymentWorkItemRecording | null)[] = [];
+  // A22-03: a cheaper plan this event started, cancelled or found off sale.
+  let planSchedule: PlanScheduleAlert | null = null;
   // F-4: this event belongs to a second trade, so nothing about the payment changed.
   let secondTrade = false;
   const {
@@ -1511,7 +1514,8 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
     };
     // A21-02: a collection that its plan or invoice cannot use becomes a
     // platform finance work item instead of rolling the payment back.
-    const { subscription: platformSubscription, workItem: planWorkItem } = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, platformPaymentEvent));
+    const { subscription: platformSubscription, workItem: planWorkItem, planSchedule: planScheduleOutcome } = await withPaymentWebhookStage("SUBSCRIPTION", () => reconcilePlatformSubscription(tx, platformPaymentEvent));
+    planSchedule = planScheduleOutcome ?? null;
     const { invoice: invoicePayment, workItem: invoiceWorkItem } = await withPaymentWebhookStage("INVOICE", () => reconcileInvoicePayment(tx, platformPaymentEvent));
     workItems = [planWorkItem, invoiceWorkItem];
 
@@ -1651,6 +1655,7 @@ async function processPaymentWebhookOnce(payload: PaymentWebhookPayloadInput, ev
   // Step T: one alert per payment, only for the attempt that first recorded it.
   if (oversoldNewlyRecorded) alertOversoldPayment(payload.provider, oversoldNewlyRecorded);
   alertPlatformPaymentWorkItems(workItems);
+  if (planSchedule) alertDuePlanResult(planSchedule);
   if (!oversoldPayment && !secondTrade) alertUnreadableCommissionSnapshot(payload, transaction, event?.id);
 
   try {

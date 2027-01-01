@@ -1671,5 +1671,14 @@ Current inventory: 130 models and 89 forward migrations, including `202610060700
   - 每個商家最多一筆 `scheduled`：建立前先在同一個 Serializable 交易取消舊的。
   - 生效時舊方案 `endedAt` 與新方案 `startedAt` 都等於預定的 1 日，不是執行時間（`src/lib/scheduled-plan-change.ts`）。
   - 一筆 `scheduled` 只在當時還有有效的付費方案、而且目標方案仍 `isActive` 時才會變成 `active`。
-- 退版：只回滾程式時，`scheduled` 的列不會再生效也不會被取消，商家維持原方案；要處理請把它們改成 `schedule_cancelled`。規則上線前結帳付款、變成 `scheduled` 的列，回滾後要由財務決定是否退款。
+- 退版：沒有 migration，所以 `prisma/rollback-compatibility.json` 不用登記（它只登記 migration）。只回滾程式時，舊程式不會讓 `scheduled` 生效，商家頁面也看不到預約，已確認改成較便宜方案的商家下個月會照原方案收費，和他們確認過的不同。回滾前先唯讀查出受影響的列：
+  ```sql
+  -- 預約中的方案（新流程沒有付款）
+  SELECT s."id", s."vendorId", s."planId", s."startedAt" FROM "VendorSubscription" s WHERE s."status" = 'scheduled' ORDER BY s."startedAt";
+  -- 其中已收款的（規則上線前的結帳單）
+  SELECT s."id", s."vendorId", p."id" AS "paymentTransactionId", p."grossAmountCents", p."status"
+  FROM "VendorSubscription" s JOIN "PaymentTransaction" p ON p."vendorId" = s."vendorId" AND p."metadata"->>'platformSubscriptionId' = s."id"
+  WHERE s."status" = 'scheduled' AND p."paymentMode" = 'platform' AND p."status" IN ('paid', 'partially_refunded');
+  ```
+  有列時，回滾前二選一並記錄：(1) 每月 1 日由平台人員手動生效：結束舊方案、啟用預約、更新 `VendorUsageLimit` 額度，時間一律用預定的 1 日 00:00 UTC；或 (2) 改成 `schedule_cancelled` 並逐一通知商家「這次更換沒有生效」。已收款的列不論選哪一種，未生效的那筆款項由財務退款。
 - 驗證：`src/lib/scheduled-plan-change.db.test.ts`（loopback 拋棄式 PostgreSQL，`public` 與 `wp18_ci` schema 各跑一次）。

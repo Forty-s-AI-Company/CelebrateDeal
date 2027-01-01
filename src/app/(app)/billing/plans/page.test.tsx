@@ -329,7 +329,7 @@ describe("/billing/plans route", () => {
     });
 
     it("shows the scheduled plan next to the current one; only the owner can take it back", async () => {
-      current({ startedAt: new Date("2027-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
+      current({ startedAt: new Date("2099-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
       const owner = renderToStaticMarkup(await BillingPlansPage({}));
       expect(owner.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
       expect(owner).toContain("取消更換");
@@ -340,6 +340,19 @@ describe("/billing/plans route", () => {
       expect(accountant.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
       expect(accountant).not.toContain("取消更換");
       expect(accountant).not.toContain('name="planId"');
+    });
+
+    it("offers no way back once the month of the change has begun", async () => {
+      current({ startedAt: new Date("2020-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
+      const html = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(html.replace(/<[^>]+>/gu, "")).toContain("1 月 1 日起改成 Starter");
+      expect(html).not.toContain("取消更換");
+    });
+
+    it("says that the change already started when 取消更換 came too late", async () => {
+      current(null);
+      const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ status: "plan_started" }) }));
+      expect(html).toContain("方案已經更換，來不及取消。");
     });
   });
 

@@ -36,7 +36,7 @@ import {
   type PayUniStagingRetryPermit,
 } from "@/lib/payuni-staging-plan-test";
 import { requireFeature } from "@/lib/feature-gates";
-import { isPlanDowngrade } from "@/lib/plan-downgrade";
+import { CURRENT_PLAN_PRICE_METADATA_KEY, isPlanDowngrade } from "@/lib/plan-downgrade";
 import { alertDuePlanResult, applyDuePlanChange, cancelScheduledPlan, type DuePlanResult } from "@/lib/scheduled-plan-change";
 import {
   platformCheckoutReusable,
@@ -612,6 +612,8 @@ export async function createPlatformPlanCheckout(formData: FormData): Promise<Pl
                   platformSubscriptionId: subscription.id,
                   billingPlanId: plan.id,
                   billingPlanCode: plan.code,
+                  // A22-03: what decides, when the money arrives, whether the plan starts now.
+                  ...(currentSubscription ? { [CURRENT_PLAN_PRICE_METADATA_KEY]: currentSubscription.plan.monthlyPriceCents } : {}),
                   ...planDiscountMetadata(pricing),
                   ...(stagingLivePlan ? { stagingPayUniPlanPermit: plan.description } : {}),
                   ...(stagingRetry ? {

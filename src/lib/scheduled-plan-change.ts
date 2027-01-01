@@ -2,6 +2,8 @@ import type { BillingPlan, Prisma, PrismaClient, VendorSubscription } from "@pri
 import { auditSnapshot } from "@/lib/audit";
 import { captureOperationalError } from "@/lib/monitoring";
 import { isPaidPlan, nextPlanMonthStart } from "@/lib/plan-downgrade";
+import { accruePlatformReferralPlanChangeCommission, appendPlatformReferralCommissionLedgerEntry } from "@/lib/platform-referral-commission";
+import { utcMonthKey } from "@/lib/settlement-month-scope";
 import {
   alertPlatformPaymentWorkItems,
   platformPaymentWorkItemMarker,
@@ -30,6 +32,10 @@ import { isRetryableTransactionConflict, runSerializable } from "@/lib/serializa
  * transaction, and it never starts without a paid plan to replace. A plan that
  * went off sale does not start either: the merchant keeps the current one and
  * the platform gets an audit entry and an alert.
+ *
+ * A payment that an older checkout already made for it earns its referral
+ * commission only when it starts, for the month it starts in: a change that is
+ * taken back never holds a month (review M-3).
  *
  * Every writer runs Serializable and reads the same rows here, so two that
  * overlap cannot both commit; a repeat finds nothing left to do.
@@ -147,6 +153,35 @@ export async function cancelScheduledPlan(tx: Prisma.TransactionClient, input: {
   return recordings;
 }
 
+/**
+ * The referral commission of a payment an older checkout made for this plan,
+ * earned as it starts: for its month, at the rate of that month, less the part
+ * already refunded. Nothing without a referral (the usual rules decide).
+ */
+async function accrueStartedPlanPayment(tx: Prisma.TransactionClient, scheduled: PlanSubscription) {
+  const payment = await collectedPayment(tx, scheduled);
+  if (!payment) return;
+  const commission = await accruePlatformReferralPlanChangeCommission(tx, {
+    vendorId: scheduled.vendorId,
+    subscriptionId: scheduled.id,
+    paymentTransactionId: payment.id,
+    providerName: payment.providerName,
+    eventIdentity: `scheduled-start:${payment.id}`,
+    grossAmountCents: payment.grossAmountCents,
+    currency: payment.currency,
+    occurredAt: scheduled.startedAt,
+    hasRefundedOrder: false,
+    serviceMonthKey: utcMonthKey(scheduled.startedAt),
+  });
+  if (!commission || payment.refundedAmountCents <= 0) return;
+  const refundedCents = Math.round((commission.commissionAmountCents * payment.refundedAmountCents) / commission.paidAmountCents);
+  if (refundedCents <= 0) return;
+  await appendPlatformReferralCommissionLedgerEntry(tx, {
+    commissionId: commission.id, entryType: "refund", amountCents: -Math.min(refundedCents, commission.commissionAmountCents),
+    providerName: payment.providerName, eventIdentity: `refund:scheduled-start:${payment.id}`, occurredAt: scheduled.startedAt,
+  });
+}
+
 /** Ends the current plan and starts the scheduled one, both at the instant its month began. */
 async function startScheduledPlan(tx: Prisma.TransactionClient, scheduled: PlanSubscription, previous: PlanSubscription) {
   const { id, vendorId, planId, startedAt, plan } = scheduled;
@@ -161,6 +196,7 @@ async function startScheduledPlan(tx: Prisma.TransactionClient, scheduled: PlanS
   };
   // A revoked entitlement stays revoked: nothing was paid here.
   await tx.vendorUsageLimit.upsert({ where: { vendorId }, create: { vendorId, ...limits, resetAt: nextPlanMonthStart(startedAt) }, update: limits });
+  await accrueStartedPlanPayment(tx, scheduled);
   await auditPlanSchedule(tx, {
     vendorId, targetId: id, action: "apply_scheduled_plan_change", actor: SYSTEM_ACTOR, before: planSnapshot(previous), after: planSnapshot(scheduled),
   });
@@ -168,6 +204,8 @@ async function startScheduledPlan(tx: Prisma.TransactionClient, scheduled: PlanS
 
 export type DuePlanOutcome = "none" | "applied" | "plan_unavailable" | "no_paid_plan";
 export type DuePlanResult = { outcome: DuePlanOutcome; state: VendorPlanState; workItems: PlatformPaymentWorkItemRecording[] };
+/** What to alert after the commit (alertDuePlanResult). */
+export type PlanScheduleAlert = Pick<DuePlanResult, "outcome" | "workItems">;
 
 /**
  * Starts the vendor's scheduled plan when its month had begun at `asOf`. Call
@@ -191,7 +229,7 @@ export async function applyDuePlanChange(tx: Prisma.TransactionClient, input: { 
 }
 
 /** After the commit. A plan that went off sale leaves the merchant on the more expensive one, so the platform has to look. */
-export function alertDuePlanResult({ outcome, workItems }: Pick<DuePlanResult, "outcome" | "workItems">) {
+export function alertDuePlanResult({ outcome, workItems }: PlanScheduleAlert) {
   alertPlatformPaymentWorkItems(workItems);
   if (outcome !== "plan_unavailable") return;
   try {

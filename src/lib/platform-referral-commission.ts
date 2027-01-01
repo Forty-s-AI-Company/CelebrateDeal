@@ -649,6 +649,10 @@ const ACTIVATED_SUBSCRIPTION_STATUSES = ["active", "ended"];
  * level go on (planPaymentInForce, countPayingReferredVendors). With several,
  * the newest one earns: the plan the vendor has now.
  *
+ * A payment belongs to the month its plan started in: the month it pays for,
+ * which is the month it was paid in except for an older checkout of a cheaper
+ * plan that started the next month (A22-03 review M-3).
+ *
  * Called only by the event that took the commission from something to nothing,
  * in that event's own Serializable transaction. A repeated notification, the
  * start of a chargeback, or anything that arrives after finance voided the
@@ -659,14 +663,16 @@ const ACTIVATED_SUBSCRIPTION_STATUSES = ["active", "ended"];
  */
 async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, reversed: { vendorId: string; serviceMonthKey: string }) {
   const { vendorId, serviceMonthKey } = reversed;
-  const [from, until] = [new Date(`${serviceMonthKey}-01T00:00:00.000Z`), new Date(`${serviceMonthKey}-01T00:00:00.000Z`)];
+  const [paidFrom, from, until] = [0, 1, 2].map(() => new Date(`${serviceMonthKey}-01T00:00:00.000Z`)) as [Date, Date, Date];
   until.setUTCMonth(until.getUTCMonth() + 1);
+  // A plan starts at its payment, or on the first of the month after it.
+  paidFrom.setUTCMonth(paidFrom.getUTCMonth() - 1);
   const payments = await db.paymentTransaction.findMany({
     where: {
       vendorId,
       paymentMode: "platform",
       status: { in: REMAINING_PAYMENT_STATUSES },
-      occurredAt: { gte: from, lt: until },
+      occurredAt: { gte: paidFrom, lt: until },
       metadata: { path: ["billingPurpose"], equals: PLAN_CHECKOUT_BILLING_PURPOSE },
       platformReferralCommission: null,
     },
@@ -677,7 +683,7 @@ async function accrueRemainingPlanPayment(db: PlatformReferralReversalDb, revers
     const subscriptionId = (payment.metadata as { platformSubscriptionId?: unknown }).platformSubscriptionId;
     if (typeof subscriptionId !== "string" || platformPaymentWorkItemMarker(payment.metadata)) continue;
     const subscription = await db.vendorSubscription.findFirst({
-      where: { id: subscriptionId, vendorId, status: { in: ACTIVATED_SUBSCRIPTION_STATUSES } }, select: { id: true },
+      where: { id: subscriptionId, vendorId, status: { in: ACTIVATED_SUBSCRIPTION_STATUSES }, startedAt: { gte: from, lt: until } }, select: { id: true },
     });
     if (!subscription) continue;
     const referral = await laterPaymentReferral(db, {

@@ -36,6 +36,29 @@ function isFixedPriceTestPlan(plan: Pick<BillingPlan, "id" | "code">) {
   return plan.id === WP4_SANDBOX_FIXTURE.planId || Object.hasOwn(PAYUNI_STAGING_PLAN_PRICES_CENTS, plan.code);
 }
 
+/** Checkout metadata: the monthly price of the plan the merchant had when the checkout started (A22-03 review M-2). */
+export const CURRENT_PLAN_PRICE_METADATA_KEY = "currentPlanMonthlyPriceCents";
+
+/**
+ * A plan checkout's payment that arrives for a cheaper plan. Decided with what
+ * the checkout fixed, never with prices changed since: the amount it charged,
+ * against the current plan's price stored on it. A checkout from before that
+ * price was stored compares with the current plan's price now. Either way, a
+ * payment below the current plan's fee would make this month cheaper if it
+ * started now, so it starts next month.
+ */
+export function paidPlanStartsNextMonth(
+  target: Pick<BillingPlan, "id" | "code">,
+  payment: { grossAmountCents: number; metadata: unknown },
+  current: { plan: Pick<BillingPlan, "code" | "monthlyPriceCents"> } | null | undefined,
+) {
+  if (!current || !isPaidPlan(current.plan) || isFixedPriceTestPlan(target)) return false;
+  const metadata = payment.metadata && typeof payment.metadata === "object" && !Array.isArray(payment.metadata) ? payment.metadata as Record<string, unknown> : {};
+  const stored = metadata[CURRENT_PLAN_PRICE_METADATA_KEY];
+  const currentPrice = typeof stored === "number" && Number.isSafeInteger(stored) ? stored : current.plan.monthlyPriceCents;
+  return payment.grossAmountCents < currentPrice;
+}
+
 /** `current` is the merchant's active subscription. The same price is not cheaper: such a change starts at once. */
 export function isPlanDowngrade(target: PlanPrice, current: { plan: Pick<BillingPlan, "code" | "monthlyPriceCents"> } | null | undefined) {
   if (!current || !isPaidPlan(current.plan)) return false;
