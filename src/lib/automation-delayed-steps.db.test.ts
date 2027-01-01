@@ -966,6 +966,84 @@ describe("審查修正（PR #601）", () => {
     await expect(db.customerTagAssignment.count({ where: { vendorId: t.vendor.id, tag: "第二天" } })).resolves.toBe(0);
   });
 
+  it("A22-02 recheck MAJOR-1 and MINOR-1: at the monthly e-mail limit a mixed step still runs its other actions; an e-mail-only step waits, without the 24-hour skip", async () => {
+    const t = await tenant();
+    const mixed = await rule(t);
+    await step(t, mixed.id, 60, [TAG_ACTION, EMAIL_ACTION]);
+    const mailOnly = await rule(t);
+    await step(t, mailOnly.id, 60, [EMAIL_ACTION]);
+    const lead = await registration(t);
+    await registered(t, lead);
+    const mixedRun = await db.delayedStepRun.findFirstOrThrow({ where: { vendorId: t.vendor.id, automationRuleId: mixed.id } });
+    const mailRun = await db.delayedStepRun.findFirstOrThrow({ where: { vendorId: t.vendor.id, automationRuleId: mailOnly.id } });
+    // Fixed December times, so the month's usage does not depend on today's date.
+    const anchor = new Date("2026-12-01T01:00:00.123Z");
+    await db.delayedStepRun.updateMany({ where: { vendorId: t.vendor.id }, data: { anchorAt: anchor, nextRunAt: after(anchor, 60 * MINUTE) } });
+    const plan = await db.billingPlan.create({ data: { name: `A22-02 ${randomUUID().slice(0, 8)}`, code: `a22-02-${randomUUID().slice(0, 12)}`, includedEmails: 1 } });
+    try {
+      await db.vendorSubscription.create({ data: { vendorId: t.vendor.id, planId: plan.id, startedAt: new Date("2026-11-01T00:00:00.000Z") } });
+      const usedId = `email_a22_02_${randomUUID().replaceAll("-", "")}`;
+      await db.emailDelivery.create({
+        data: {
+          id: usedId, vendorId: t.vendor.id, sourceTemplateId: "a22-02", trigger: "registration_confirmed", payloadEncryptedEnvelope: "synthetic",
+          recipientHash: "a22-02", recipientMaskedEmail: "a***@example.test", idempotencyKey: usedId, status: "sent", sentAt: new Date("2026-12-01T00:30:00.000Z"),
+        },
+      });
+
+      await expect(processDueDelayedStepRuns({ now: after(anchor, 61 * MINUTE), vendorId: t.vendor.id })).resolves.toEqual([{ runId: mixedRun.id, status: "executed", emailsQueued: 1 }]);
+      // The tag is written; its e-mail is queued and the dispatch holds it.
+      await expect(db.customerTagAssignment.count({ where: { vendorId: t.vendor.id, tag: "第二天" } })).resolves.toBe(1);
+      await expect(stepMails(t)).resolves.toHaveLength(1);
+      // The e-mail-only step was not claimed: it waits for the next check of the limit.
+      const firstHeld = after(anchor, 61 * MINUTE);
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, attemptCount: 0, claimedAt: null, nextRunAt: new Date("2026-12-02T00:00:00.000Z"), monthlyLimitHeldAt: firstHeld });
+      // The mixed step ran: its run holds nothing.
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mixedRun.id } })).toMatchObject({ monthlyLimitHeldAt: null });
+
+      // Two days late, still full: not skipped.
+      await expect(processDueDelayedStepRuns({ now: new Date("2026-12-03T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([]);
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ cursorDelayMinutes: -1, nextRunAt: new Date("2026-12-04T00:00:00.000Z"), monthlyLimitHeldAt: firstHeld });
+      // A bigger plan: it runs, three days late.
+      await db.billingPlan.update({ where: { id: plan.id }, data: { includedEmails: 5 } });
+      await expect(processDueDelayedStepRuns({ now: new Date("2026-12-04T00:01:00.000Z"), vendorId: t.vendor.id })).resolves.toEqual([{ runId: mailRun.id, status: "executed", emailsQueued: 1 }]);
+      expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: mailRun.id } })).toMatchObject({ status: "completed", monthlyLimitHeldAt: null });
+    } finally {
+      await db.vendor.deleteMany({ where: { id: t.vendor.id } });
+      await db.billingPlan.delete({ where: { id: plan.id } });
+    }
+  });
+
+  it("A22-02 review MINOR-2: a step that mails waits while the run's earlier step e-mail is unsent, so held mail never goes out in a burst", async () => {
+    const t = await tenant();
+    const r = await rule(t);
+    await step(t, r.id, 60, [EMAIL_ACTION]);
+    await step(t, r.id, 120, [EMAIL_ACTION]);
+    await step(t, r.id, 180, [TAG_ACTION]);
+    const lead = await registration(t);
+    await registered(t, lead);
+    const run = await onlyRun(t);
+    await expect(processDueDelayedStepRuns({ now: after(run.anchorAt, 61 * MINUTE), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "executed", emailsQueued: 1 }]);
+    const [held] = await stepMails(t);
+    // Held by the monthly limit until the next UTC day.
+    const nextCheck = after(run.anchorAt, DAY);
+    await db.emailDelivery.update({ where: { id: held!.id }, data: { nextAttemptAt: nextCheck, lastErrorCode: `monthly_limit_deferred:${run.anchorAt.getTime()}` } });
+    await expect(processDueDelayedStepRuns({ now: after(run.anchorAt, 121 * MINUTE), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "waiting_previous" }]);
+    expect(await db.delayedStepRun.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({ cursorDelayMinutes: 60, nextRunAt: nextCheck, claimedAt: null, attemptCount: 0, status: "active" });
+    await expect(stepMails(t)).resolves.toHaveLength(1);
+
+    // Still queued for the round (not held): a short wait.
+    await db.emailDelivery.update({ where: { id: held!.id }, data: { nextAttemptAt: after(run.anchorAt, 120 * MINUTE), lastErrorCode: null } });
+    await db.delayedStepRun.update({ where: { id: run.id }, data: { nextRunAt: after(run.anchorAt, 120 * MINUTE) } });
+    await expect(processDueDelayedStepRuns({ now: after(run.anchorAt, 121 * MINUTE), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "waiting_previous" }]);
+    expect((await db.delayedStepRun.findUniqueOrThrow({ where: { id: run.id } })).nextRunAt).toEqual(after(run.anchorAt, 126 * MINUTE));
+
+    // Sent: the next step mails.
+    await expect(work(t, after(run.anchorAt, 127 * MINUTE))).resolves.toEqual([{ runId: run.id, status: "executed", emailsQueued: 1 }]);
+    // A step without an e-mail does not wait for one.
+    await db.emailDelivery.updateMany({ where: { vendorId: t.vendor.id }, data: { status: "queued", sentAt: null, nextAttemptAt: nextCheck, lastErrorCode: `monthly_limit_deferred:${run.anchorAt.getTime()}` } });
+    await expect(processDueDelayedStepRuns({ now: after(run.anchorAt, 181 * MINUTE), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "executed" }]);
+  });
+
   it("M2: a booking address gets the step e-mail only with a verified registration of the same address at this vendor", async () => {
     const t = await tenant();
     const other = await tenant();
@@ -1266,7 +1344,7 @@ describe("第二輪審查修正（PR #601）", () => {
 });
 
 describe("Q-12：延遲步驟的細節", () => {
-  it("a later step that fails until the run is cancelled as failed does not withdraw the e-mails earlier steps (or its own first attempt) already queued", async () => {
+  it("a later step that fails until the run is cancelled as failed does not withdraw the e-mail its first attempt already queued", async () => {
     const t = await tenant({ line: true });
     const r = await rule(t);
     const line = { type: "line_push", message: "第三天的提醒" };
@@ -1278,8 +1356,10 @@ describe("Q-12：延遲步驟的細節", () => {
     });
     await registered(t, lead);
     const run = await onlyRun(t);
-    // Step 1 queues its e-mail; the queue is busy, so it is still waiting to be sent.
     await expect(processDueDelayedStepRuns({ now: after(run.anchorAt, 61 * MINUTE), vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "executed", emailsQueued: 1 }]);
+    // A22-02 review MINOR-2: a step that mails waits for the run's earlier unsent e-mail, so step 1's goes out first.
+    const [first] = await stepMails(t);
+    await expect(dispatchEmailDelivery(first!.id)).resolves.toEqual({ status: "sent" });
     // Step 2 queues its e-mail, then its LINE message fails on every attempt.
     vi.spyOn(db.lineDelivery, "create").mockRejectedValue(new Error("synthetic LINE failure"));
     const due2 = after(run.anchorAt, 121 * MINUTE);
@@ -1291,11 +1371,11 @@ describe("Q-12：延遲步驟的細節", () => {
     }
     now = after(now, DELAYED_STEP_LEASE_MS + MINUTE);
     await expect(processDueDelayedStepRuns({ now, vendorId: t.vendor.id })).resolves.toEqual([{ runId: run.id, status: "cancelled", cancelReason: "failed" }]);
+    // The retries resumed the step: they never waited for the step's own e-mail.
     const mails = await stepMails(t);
-    expect(mails).toHaveLength(2);
-    expect(mails.every((mail) => mail.status === "queued")).toBe(true);
-    // Both still go out: the failure stops the run, not what it already queued.
-    for (const mail of mails) await expect(dispatchEmailDelivery(mail.id)).resolves.toEqual({ status: "sent" });
+    expect(mails.map((mail) => mail.status)).toEqual(["sent", "queued"]);
+    // It still goes out: the failure stops the run, not what it already queued.
+    await expect(dispatchEmailDelivery(mails[1]!.id)).resolves.toEqual({ status: "sent" });
     expect(provider.send).toHaveBeenCalledTimes(2);
     await expect(db.automationExecutionLog.count({ where: { vendorId: t.vendor.id, eventId: { startsWith: "delayed-step:" }, status: "failed" } })).resolves.toBe(1);
   });

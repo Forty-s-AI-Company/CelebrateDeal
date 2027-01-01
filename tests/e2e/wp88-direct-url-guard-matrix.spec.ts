@@ -82,9 +82,9 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
 
   // These counts are intentionally exact. A new protected page must update
   // this matrix, so it cannot silently evade direct-URL review.
-  expect(sourceFiles).toHaveLength(110);
+  expect(sourceFiles).toHaveLength(111);
   expect(familyCounts).toEqual({
-    vendorContext: 9,
+    vendorContext: 10,
     vendorManagerMember: 3,
     vendorSupportMember: 2,
     vendorOwner: 2,
@@ -97,6 +97,10 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
   const referralsPage = path.join(workspaceRoot, "src", "app", "(app)", "referrals", "page.tsx");
   expect(sourceFiles).toContain(referralsPage);
   expect(guardFor(readFileSync(referralsPage, "utf8"))).toBe("vendorContext");
+  // A22-07: a member's own course shares, open to every back-office role.
+  const courseEarningsPage = path.join(workspaceRoot, "src", "app", "(app)", "course-earnings", "page.tsx");
+  expect(sourceFiles).toContain(courseEarningsPage);
+  expect(guardFor(readFileSync(courseEarningsPage, "utf8"))).toBe("vendorContext");
   const courseCommunityPage=path.join(workspaceRoot,"src","app","(app)","products","[id]","community","page.tsx");
   expect(sourceFiles).toContain(courseCommunityPage);
   expect(guardFor(readFileSync(courseCommunityPage,"utf8"))).toBe("vendorManager");

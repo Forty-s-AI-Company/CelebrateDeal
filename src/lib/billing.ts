@@ -1,11 +1,12 @@
 import type { BillingPlan, PaymentTransaction, Prisma, UsageRecord, VendorSubscription } from "@prisma/client";
 import { createHash } from "node:crypto";
 import { isSupportedCheckoutCurrency, SUPPORTED_CHECKOUT_CURRENCY, UnsupportedCurrencyError } from "@/lib/checkout-currency";
+import { readCourseSharesOfMonth, withheldPromoterShareCents } from "@/lib/course-share-month";
 import { getDb } from "@/lib/db";
 import { ledgerCentsToNumber } from "@/lib/ledger-cents";
 import { betaPlanCoveredMonth, planFeePrepaid } from "@/lib/plan-fee-month";
 import { SETTLED_PAYMENT_STATUSES, settlementMonthPaymentWhere } from "@/lib/settlement-month-scope";
-import { MissingSubscriptionError, platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
+import { courseSharePayerOf, MissingSubscriptionError, platformCollects, settlementMonthPlan } from "@/lib/settlement-plan";
 import { blockingStreamUsageReconciliation } from "@/lib/stream-usage-reconciliation";
 import { estimateVendorUsage, MONTHLY_USAGE_SNAPSHOT_RECORD_TYPE } from "@/lib/usage-estimation";
 
@@ -267,7 +268,7 @@ const NO_PLAN = {
   overflowWatchHourPriceCents: 0, overflowEventUnitPriceCents: 0, overflowAffiliateUnitPriceCents: 0, overflowStorageMinutePriceCents: 0,
 };
 
-/** `money`: the payment count, the refunds booked into the month and the balance carried into it. */
+/** `money`: the payment count, the refunds booked into the month, the balance carried into it and the students' course shares. */
 async function assertSomethingToSettle(db: ReturnType<typeof getDb>, vendorId: string, monthKey: string, money: Array<number | bigint | null>) {
   if (money.some(Boolean)) return;
   const draft = await db.settlement.findUnique({ where: { vendorId_monthKey: { vendorId, monthKey } }, select: { id: true } });
@@ -286,7 +287,7 @@ async function planFeeExceptions(db: ReturnType<typeof getDb>, vendorId: string,
 export async function calculateSettlement(vendorId: string, monthKey: string) {
   const db = getDb();
   const { start, end } = monthRange(monthKey);
-  const [subscription, usageRecords, measuredUsage, streamUsageLedgerEntries, streamUsageAllocationResult, streamUsageBillingDecision, transactions, refundTotal, commissionTotal, nonTwdRefundCount, unclassifiedTransactionCount, unclassifiedRefundCount, carriedIn] = await Promise.all([
+  const [subscription, usageRecords, measuredUsage, streamUsageLedgerEntries, streamUsageAllocationResult, streamUsageBillingDecision, transactions, refundTotal, commissionTotal, nonTwdRefundCount, unclassifiedTransactionCount, unclassifiedRefundCount, carriedIn, courseShares] = await Promise.all([
     settlementMonthPlan(db, vendorId, { start, end }) as Promise<SubscriptionWithPlan | null>,
     db.usageRecord.findMany({ where: { vendorId, monthKey } }),
     estimateVendorUsage(vendorId, monthKey),
@@ -365,6 +366,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
       where: { vendorId, targetMonthKey: monthKey },
       _sum: { amountCents: true },
     }),
+    readCourseSharesOfMonth(db, { vendorId, monthKey }),
   ]);
 
   const platformCollected = platformCollects(subscription);
@@ -380,8 +382,13 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
     throw new UnsupportedCurrencyError("Monthly settlement");
   }
 
+  // A22-06: the students' course shares that the platform pays. A month the
+  // merchant collected itself takes nothing, but still gives back what an
+  // earlier platform-collected month took for a share that was refunded or voided.
+  const coursePromoterShareCents = withheldPromoterShareCents(courseShares);
+
   if (!subscription) {
-    await assertSomethingToSettle(db, vendorId, monthKey, [transactions.length, refundTotal._sum.refundAmountCents, carriedIn._sum.amountCents]);
+    await assertSomethingToSettle(db, vendorId, monthKey, [transactions.length, refundTotal._sum.refundAmountCents, carriedIn._sum.amountCents, coursePromoterShareCents]);
   }
   const plan = subscription?.plan ?? NO_PLAN;
   const { monthlyFeePrepaid, overageFree } = await planFeeExceptions(db, vendorId, monthKey, subscription);
@@ -468,7 +475,7 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
   const affiliateCommissionCents = commissionTotal._sum.amountCents ?? 0;
   const payoutableAmountCents = (platformCollected
     ? grossRevenueCents - netGatewayFeeCents - netPlatformFeeCents
-    : 0) + carriedInCents;
+    : 0) - coursePromoterShareCents + carriedInCents;
 
   return {
     subscription,
@@ -496,6 +503,9 @@ export async function calculateSettlement(vendorId: string, monthKey: string) {
     carriedInCents,
     /** Merchant-paid affiliate commission for the month; informational, never deducted (D-31 A). */
     affiliateCommissionCents,
+    /** Taken from the payout for students' course shares (A22-06); negative gives back. */
+    coursePromoterShareCents,
+    coursePromoterPayer: courseSharePayerOf(subscription),
     payoutableAmountCents,
     // Before any manual adjustment; a negative payable carries forward.
     finalPayoutAmountCents: Math.max(0, payoutableAmountCents),

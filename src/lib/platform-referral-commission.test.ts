@@ -29,7 +29,7 @@ const db = {
     create: mocks.ledgerCreate,
   },
   platformReferralVendorStop: { findUnique: mocks.stopFindUnique },
-  platformReferralPayout: { findUnique: vi.fn(async () => null) },
+  platformReferralPayout: { findMany: vi.fn(async () => []) },
   paymentTransaction: { findFirst: mocks.paymentFindFirst },
 };
 

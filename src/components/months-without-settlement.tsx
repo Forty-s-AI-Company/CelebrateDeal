@@ -8,6 +8,7 @@ function unsettledMoney(row: UnsettledMonth) {
     ...(row.paymentCount > 0 ? [{ label: "有收款", detail: `${row.paymentCount} 筆付款，付款金額合計 ${formatCurrency(row.grossAmountCents)}（未扣手續費與退款）` }] : []),
     ...(row.refundCount > 0 ? [{ label: "要扣回的退款", detail: `${row.refundCount} 筆，退款金額合計 ${formatCurrency(row.refundAmountCents)}（未扣退回的手續費）` }] : []),
     ...(row.carriedInCents === 0 ? [] : [{ label: "要扣回的結轉", detail: `前期負餘額 ${formatCurrency(Math.abs(row.carriedInCents))}` }]),
+    ...(row.courseShareReturnedCents > 0 ? [{ label: "要還給商家的學生分潤", detail: formatCurrency(row.courseShareReturnedCents) }] : []),
   ];
 }
 

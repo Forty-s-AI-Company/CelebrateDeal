@@ -35,7 +35,8 @@ import { allowsLegacyAffiliateAttribution, defaultAffiliateCode } from "@/lib/li
 import { validateRegistrationFormAnswers } from "@/lib/registration-form-answers";
 import { ensureFixedSessionAlreadyRegisteredDelivery, ensureFormSubmissionVerificationDelivery } from "@/lib/email-delivery";
 import { deliveryIdForStatuses, scheduleImmediateEmailDispatch } from "@/lib/email-delivery-immediate";
-import { roomRegistrationCredit } from "@/lib/live-partner-entry";
+import { registeredEntryClick, roomRegistrationCredit } from "@/lib/live-partner-entry";
+import { recordEntryClick, stickRegistrationEntry } from "@/lib/attribution-entry-click";
 import { captureOperationalError } from "@/lib/monitoring";
 import { FORM_SUBMISSION_VERIFICATION_TTL_MS } from "@/lib/form-submission-verification";
 import { funnelVisitorIdFromRequest, publishedSinglePageCollectsWithoutLive, resolveTrustedFunnelSubmission } from "@/lib/funnel-runtime";
@@ -171,6 +172,79 @@ async function resolveSubmissionAttribution({
         liveShareCode: resolvedLiveShareCode,
       });
   return { referral, attribution, liveShareCode: resolvedLiveShareCode };
+}
+
+type RegistrationEntry = {
+  request: Request;
+  vendorId: string;
+  liveId: string | null;
+  quotaPolicy: unknown;
+  attribution: Awaited<ReturnType<typeof resolveSubmissionAttribution>>["attribution"];
+  /** This request creates the registration; false once the e-mail is known. */
+  isNew: boolean;
+};
+
+/** The browser's own click when it already names the registration's downline, else the click to record. */
+function registrationEntryClick({ request, vendorId, liveId, quotaPolicy, attribution }: RegistrationEntry) {
+  if (!attribution || !liveId) return null;
+  return registeredEntryClick(attribution, { vendorId, liveId, quotaPolicy, cookieHeader: request.headers.get("cookie") });
+}
+
+/** The page only: its query can carry a retry token or a share code. */
+function registrationPath(request: Request) {
+  try {
+    return new URL(request.headers.get("referer") ?? "/", request.url).pathname;
+  } catch {
+    return "/";
+  }
+}
+
+/**
+ * A22-04: the page a viewer registers on is the newest entry, also when the
+ * e-mail was registered before. This browser's click then names the page's
+ * downline, so click, sale and commission name one person. It happens for
+ * every accepted registration alike, so the answer does not tell who brought
+ * an e-mail in, and it touches the sender's own browser only: a stored
+ * registration changes its source only for its verified registrant.
+ *
+ * The registration is already stored and answered here, so a failure is
+ * reported and never shown to the viewer.
+ */
+async function withRegistrationEntry(response: NextResponse, submissionId: string, entry: RegistrationEntry) {
+  if (response.status >= 400) return response;
+  try {
+    const outcome = await registrationEntryClick(entry);
+    if (!outcome) return response;
+    const { request, vendorId } = entry;
+    const recorded = outcome.kind === "keep" && outcome.clickId
+      ? { clickId: outcome.clickId, visitorId: visitorIdFromRequest(request) }
+      : outcome.kind === "record" ? await recordEntryClick(request, {
+          vendorId, liveId: entry.liveId!, attribution: outcome.attribution, affiliateId: outcome.affiliateId, landingPath: registrationPath(request),
+        }) : null;
+    if (!recorded) return response;
+    await storeRegistrationSource(submissionId, entry, outcome.affiliateId ? recorded.clickId : null);
+    return stickRegistrationEntry(request, response, recorded);
+  } catch (error) {
+    captureOperationalError(error, { source: "form_submission", operation: "registration_entry_click", status: "registered_without_entry" },
+      { level: "error", fingerprint: ["form-submission-registration-entry-click"] });
+    return response;
+  }
+}
+
+/** Reports read this click as a promoter's, so one without a promoter account is not stored (m-1). */
+async function storeRegistrationSource(submissionId: string, { request, vendorId, isNew }: RegistrationEntry, clickId: string | null) {
+  const isRegistrant = !isNew && holdsRegistrationCookie(request, submissionId, new Date());
+  if (!isRegistrant && (!isNew || !clickId)) return;
+  await getDb().formSubmission.updateMany({
+    where: { id: submissionId, form: { vendorId }, ...(isNew ? { affiliateClickId: null } : {}) },
+    data: { affiliateClickId: clickId },
+  });
+}
+
+/** The browser's click the referral came from, unless it belongs to an earlier link (withRegistrationEntry stores its own). */
+async function submissionClickId(referral: Awaited<ReturnType<typeof resolveSubmissionAttribution>>["referral"], entry: RegistrationEntry) {
+  if (referral?.source !== "cookie" || (await registrationEntryClick(entry))?.kind === "record") return null;
+  return referral.clickId ?? null;
 }
 
 async function loadFormLiveQuotaPolicy({
@@ -943,8 +1017,10 @@ async function processSubmission(request: Request, native?: { formData: FormData
   if (liveShareCode && !attribution) {
     return NextResponse.json({ error: "Live share unavailable" }, { status: 400 });
   }
+  const entry: RegistrationEntry = { request, vendorId: form.vendorId, liveId: submittedLiveId, quotaPolicy: liveContext.quotaPolicy, attribution, isNew: !duplicate };
   if (duplicate) {
-    return respondToRepeatedSubmission({ request, form, duplicate, email, seat, redirectTo: parsed.data.redirectTo, isNativeFormPost });
+    const response = await respondToRepeatedSubmission({ request, form, duplicate, email, seat, redirectTo: parsed.data.redirectTo, isNativeFormPost });
+    return withRegistrationEntry(response, duplicate.id, entry);
   }
 
   const submissionId = stableSubmissionId(parsed.data.formId, submittedLiveId, email);
@@ -971,7 +1047,7 @@ async function processSubmission(request: Request, native?: { formData: FormData
         verificationStatus: "UNVERIFIED",
         verificationVersion: 1,
         verificationExpiresAt,
-        affiliateClickId: referral?.source === "cookie" ? referral.clickId ?? null : null,
+        affiliateClickId: await submissionClickId(referral, entry),
       }, funnelSource, seat);
   } catch (error) {
     if (!isUniqueConflict(error)) return rethrowOrFixedSessionResponse(error);
@@ -1003,7 +1079,8 @@ async function processSubmission(request: Request, native?: { formData: FormData
       return NextResponse.json({ error: "Verification email unavailable" }, { status: 503 });
     }
     await dispatchMissedFormRegistered(form.vendorId, concurrentSubmission.id, email, missedAutomation);
-    return submissionResponse(request, parsed.data.redirectTo, isNativeFormPost, concurrentSubmission.id, false, await confirmedSessionFor(seat, concurrentSubmission.id, form.vendor.timezone));
+    const response = submissionResponse(request, parsed.data.redirectTo, isNativeFormPost, concurrentSubmission.id, false, await confirmedSessionFor(seat, concurrentSubmission.id, form.vendor.timezone));
+    return withRegistrationEntry(response, concurrentSubmission.id, { ...entry, isNew: false });
   }
   await recordLeadAttribution(submission.id, attribution);
   const verificationQueued = await enqueueSubmissionVerificationSafely({
@@ -1022,7 +1099,8 @@ async function processSubmission(request: Request, native?: { formData: FormData
 
   await dispatchFormRegistered(form.vendorId, submission.id, email, funnelSource?.pageId ?? null);
 
-  return submissionResponse(request, parsed.data.redirectTo, isNativeFormPost, submission.id, true, await confirmedSessionFor(seat, submission.id, form.vendor.timezone));
+  const response = submissionResponse(request, parsed.data.redirectTo, isNativeFormPost, submission.id, true, await confirmedSessionFor(seat, submission.id, form.vendor.timezone));
+  return withRegistrationEntry(response, submission.id, entry);
 }
 
 function submissionResponse(

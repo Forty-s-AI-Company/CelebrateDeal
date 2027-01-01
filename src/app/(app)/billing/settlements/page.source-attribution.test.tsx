@@ -23,6 +23,7 @@ const settlement = (id: string, status: string, overrides: Record<string, unknow
   refundAmountCents: 0,
   payoutableAmountCents: 234500,
   carriedInCents: 0,
+  coursePromoterShareCents: 0,
   carriedOutCents: 0,
   monthlyFeeCents: 10000,
   overflowFeeCents: 2000,

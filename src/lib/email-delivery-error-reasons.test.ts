@@ -33,6 +33,10 @@ const KNOWN_CODES = [
   "automation_step_superseded",
   "daily_limit_deferred",
   "daily_limit_skipped",
+  // A22-02: the monthly limit of the vendor's plan.
+  "monthly_limit_deferred",
+  "monthly_limit_resumed",
+  "monthly_limit_expired",
   // WO-D4: written by the e-mail provider webhook (src/lib/email-provider-events.ts).
   "provider_delivery_delayed",
   "provider_bounced_temporary",
@@ -106,6 +110,7 @@ describe("describeEmailDeliveryError", () => {
       "configuration", "network", "provider_rejected", "invalid_response", "internal",
       "recipient_blacklisted", "verification_superseded", "sequence_superseded", "automation_step_superseded",
       "sequence_recipient_purchased", "automation_recipient_purchased", "session_cancelled", "session_changed", "daily_limit_deferred", "daily_limit_skipped",
+      "monthly_limit_deferred", "monthly_limit_expired",
       // WO-D4: the provider webhook writes these through constants.
       "provider_delivery_delayed", "provider_bounced_temporary", "provider_bounced_permanent", "provider_complained",
       "provider_failed", "provider_suppressed",
@@ -176,6 +181,26 @@ describe("describeEmailDeliveryError", () => {
     expect(describeEmailDeliveryError(`daily_limit_released:${releasedAt}:stale_delivery_lease`)).toBe("先前的寄送工作中斷，系統已回收並準備重試。");
     // Deferred again after a failed retry: the earlier failure, never the marker.
     expect(describeEmailDeliveryReason(`daily_limit_deferred:daily_limit_released:${releasedAt}:network`)?.earlier?.text).toBe("寄送服務連線暫時失敗，系統會自動重試。");
+  });
+
+  it("explains mail the plan's monthly limit holds or ended, never the markers (A22-02)", () => {
+    const held = describeEmailDeliveryReason("monthly_limit_deferred:1773111600000");
+    expect(held).toEqual({ text: "本月寄信量已達方案上限，這封行銷信暫停寄送；下個月或改用較高的方案後會自動寄出，暫停超過 7 天就不再寄。", tone: "info" });
+    expect(describeEmailDeliveryReason("monthly_limit_deferred:1773111600000:network")).toEqual({
+      ...held,
+      earlier: { text: "寄送服務連線暫時失敗，系統會自動重試。", tone: "error" },
+    });
+    expect(describeEmailDeliveryReason("monthly_limit_expired")).toEqual({ text: "本月寄信量已達方案上限，這封行銷信暫停超過 7 天，不會再寄出。", tone: "warning" });
+    expect(describeEmailDeliveryReason("monthly_limit_released:1773198000000:1773111600000")).toBeNull();
+    // Recheck NIT-N3: let go and waiting its turn, with no requeue button: say so, and keep an earlier failure apart.
+    const resumed = { text: "本月寄信量已有空間，這封行銷信已解除暫停，正在排隊，會自動寄出。", tone: "info" };
+    expect(describeEmailDeliveryReason("monthly_limit_resumed:1773111600000")).toEqual(resumed);
+    expect(describeEmailDeliveryReason("monthly_limit_resumed:1773111600000:network")).toEqual({ ...resumed, earlier: { text: "寄送服務連線暫時失敗，系統會自動重試。", tone: "error" } });
+    expect(describeEmailDeliveryReason("monthly_limit_released:1773198000000:1773111600000:network")?.text).toContain("連線暫時失敗");
+    // Moved on by the daily limit: the daily explanation, and no earlier failure while there is none.
+    const daily = describeEmailDeliveryReason("daily_limit_deferred:monthly_limit_deferred:1773111600000");
+    expect(daily?.text).toContain("今天的寄信量已達每日上限");
+    expect(daily?.earlier).toBeUndefined();
   });
 
   it("explains a delayed automation step stopped by a purchase as a normal outcome (B5)", () => {

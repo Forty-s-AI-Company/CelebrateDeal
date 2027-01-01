@@ -38,6 +38,7 @@ const activePlan = {
   includedStreamMinutes: 6000,
   includedEvents: 10,
   includedAffiliates: 50,
+  includedEmails: 10_000,
   includedStorageMinutes: 1200,
   includedCredits: 500,
   paymentServiceFeeCents: 300,
@@ -66,6 +67,7 @@ describe("billing plans source attribution", () => {
   it("renders a sanitized form-post pending checkout for an owner", async () => {
     mocks.subscriptionFindFirst.mockImplementation(async (query) => {
       if (query.where?.status === "pending_payment") return { id: "subscription-pending" };
+      if (query.where?.status === "scheduled") return null;
       return {
         id: "subscription-current",
         planId: "plan-retired",

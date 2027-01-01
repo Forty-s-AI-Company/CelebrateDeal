@@ -214,8 +214,9 @@ const PAYOUT_DIFFERENCE_LIMIT = 200;
 
 /**
  * A21-03: payouts whose commission ledger changed after they were batched,
- * paid or voided. They are left out of new batches; only a batched one can be
- * recalculated, and nothing is taken back automatically.
+ * paid or voided. New batches never change them; only a batched one can be
+ * recalculated, late commission of a paid one goes into a later month's payout
+ * (A22-05), and nothing is taken back automatically.
  */
 function PayoutDifferences({ rows }: { rows: PlatformReferralPayoutDifference[] }) {
   if (rows.length === 0) return null;
@@ -224,7 +225,7 @@ function PayoutDifferences({ rows }: { rows: PlatformReferralPayoutDifference[] 
       <div className="px-5 pt-5">
         <h2 className="font-semibold text-slate-950">金額和佣金帳目不同的出款</h2>
         <p className="mt-1 text-sm text-slate-500">
-          進批次或出款之後有退款、拒付或新佣金，出款金額和目前的佣金帳目對不上。建立批次時會略過這些，其他推薦人照常。最多列出 {PAYOUT_DIFFERENCE_LIMIT} 筆，月份新的在前。
+          進批次或出款之後有退款、拒付或新佣金，出款金額和目前的佣金帳目對不上。建立批次時不會更改這些出款，其他推薦人照常；已出款後補上的佣金會併入之後月份的出款。最多列出 {PAYOUT_DIFFERENCE_LIMIT} 筆，月份新的在前。
         </p>
       </div>
       <table className="mt-4 w-full min-w-[760px] text-sm">
@@ -245,7 +246,7 @@ function PayoutDifferences({ rows }: { rows: PlatformReferralPayoutDifference[] 
                     <FormSubmitButton pendingChildren="重算中…" pendingMessage="正在依目前的佣金帳目重算這筆出款，請勿重複送出。" confirmMessage={`確認重算 ${row.ownerName} ${row.monthKey} 的出款？金額會從 ${formatCurrency(row.payoutAmountCents)} 改成 ${formatCurrency(row.ledgerAmountCents)}，並移出目前的批次。${row.ledgerAmountCents > 0 ? "下次建立批次時會再收進去。" : "因為已沒有應付金額，這筆會直接結案。"}`} className="min-h-11 rounded-md bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">重算這筆</FormSubmitButton>
                   </form>
                 ) : row.status === "paid" ? (
-                  row.differenceCents < 0 ? "已出款，之後佣金被沖回，等於多付。系統不會自動追回，請人工處理。" : "已出款，之後又有新佣金，這筆還沒付。系統不會自動補付，請人工處理。"
+                  row.differenceCents < 0 ? "已出款，之後佣金被沖回，等於多付。系統不會自動追回，請人工處理。" : "已出款，之後又有新佣金。差額會併入下一個還沒進批次的月份。"
                 ) : "已作廢，之後又有新佣金。系統不會自動補付，請人工確認。"}
               </td>
             </tr>
@@ -281,6 +282,11 @@ const STATUS_MESSAGES = new Map<string, string>([
 const PAYOUT_STATUS_MESSAGES = new Map<string, string>([
   ["payout_recalculated", "已依目前的佣金帳目重算，並移出原本的批次。還有應付金額的，下次建立批次時會再收進去；沒有應付金額的已直接結案。"],
 ]);
+
+/** Voiding cancels the month's own commission only; what it carried for earlier months is still owed (A22-05). */
+function carriedVoidNote(adjustmentAmountCents: number) {
+  return adjustmentAmountCents > 0 ? `其中補前期差額 ${formatCurrency(adjustmentAmountCents)} 會在下次建立批次時再出現。` : "";
+}
 
 function statusTone(status: string) {
   if (status === "paid") return "green" as const;
@@ -357,7 +363,7 @@ export default async function AdminPlatformReferralPayoutsPage({
                 <tr key={payout.id} className="align-top hover:bg-slate-50/70">
                   <td className="px-5 py-4"><p className="font-semibold text-slate-950">{payout.monthKey}</p><p className="mt-1 text-xs text-slate-500">{formatDateTime(payout.createdAt)}</p></td>
                   <td className="px-5 py-4"><p className="font-semibold text-slate-950">{payout.owner.name}</p><p className="mt-1 text-xs text-slate-500">{payout.owner.email}</p></td>
-                  <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</td>
+                  <td className="px-5 py-4 font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}{payout.adjustmentAmountCents > 0 ? <p className="mt-1 text-xs font-normal text-slate-500">含補前期差額 {formatCurrency(payout.adjustmentAmountCents)}</p> : null}</td>
                   <td className="px-5 py-4 text-slate-500">{payout.payoutBatch?.batchNumber ?? "-"}</td>
                   <td className="px-5 py-4"><Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge></td>
                   <td className="px-5 py-4 text-slate-500">{payout.outcomeReference ?? payout.outcomeReason ?? "-"}</td>
@@ -367,10 +373,10 @@ export default async function AdminPlatformReferralPayoutsPage({
                     ) : payout.status === "batched" ? (
                       <div className="grid gap-2">
                         <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="paid" /><input name="outcomeReference" required maxLength={200} placeholder="人工出款編號" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="記錄中…" pendingMessage="正在記錄平台推薦出款已付款結果，請勿重複送出。" confirmMessage="確認人工出款已完成，並將這筆平台推薦出款標記為已付款？" className="h-9 rounded-md bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800">記錄已付款</FormSubmitButton></form>
-                        <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢平台推薦出款並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆平台推薦出款？系統會依只增不改的帳目寫入沖回紀錄。" className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">記錄作廢</FormSubmitButton></form>
+                        <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢平台推薦出款並寫入沖回紀錄，請勿重複送出。" confirmDestructive confirmMessage={`確認作廢這筆平台推薦出款？系統會依只增不改的帳目寫入沖回紀錄。${carriedVoidNote(payout.adjustmentAmountCents)}`} className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">記錄作廢</FormSubmitButton></form>
                       </div>
                     ) : payout.status === "pending" ? (
-                      <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢待批次的平台推薦出款，請勿重複送出。" confirmDestructive confirmMessage="確認作廢這筆尚未批次的平台推薦出款？" className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">記錄作廢</FormSubmitButton></form>
+                      <form action={recordPlatformReferralPayoutOutcomeAction} className="flex flex-wrap gap-2"><CsrfField /><input type="hidden" name="id" value={payout.id} /><input type="hidden" name="status" value="void" /><input name="outcomeReason" required maxLength={500} placeholder="作廢原因" className="h-9 w-40 rounded-md border border-border px-2 text-xs" /><FormSubmitButton pendingChildren="作廢中…" pendingMessage="正在作廢待批次的平台推薦出款，請勿重複送出。" confirmDestructive confirmMessage={`確認作廢這筆尚未批次的平台推薦出款？${carriedVoidNote(payout.adjustmentAmountCents)}`} className="h-9 rounded-md bg-cta px-3 text-xs font-semibold text-white hover:bg-cta-dark">記錄作廢</FormSubmitButton></form>
                     ) : null}
                   </td>
                 </tr>

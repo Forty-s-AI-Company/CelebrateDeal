@@ -308,3 +308,216 @@ describe("monthly sync with changed rows (A21-03)", () => {
     await expect(batchMonth(monthKey, monthEnd)).resolves.toMatchObject({ batch: { totalCount: 1 } });
   });
 });
+
+// A22-05. A late amount is carried into ANY later month, so these tests use
+// months after every other test's (2100-2999) and only look at their own referrers.
+describe("late commission of a paid month is paid with a later month (A22-05)", () => {
+  /** `count` consecutive months; batches below run as of the year 3001. */
+  function months(count: number) {
+    const start = randomInt(2100 * 12, 2999 * 12 - count);
+    return Array.from({ length: count }, (_, index) => `${Math.floor((start + index) / 12)}-${String((start + index) % 12 + 1).padStart(2, "0")}`) as [string, string, string, string];
+  }
+  const batch = (monthKey: string) => batchMonth(monthKey, new Date("3001-01-01T00:00:00.000Z"));
+  const batchWithRetry = async (monthKey: string): Promise<unknown> => batch(monthKey).catch((error: unknown) => {
+    if (!isRetryableTransactionConflict(error)) throw error;
+    return batchWithRetry(monthKey);
+  });
+  const differencesOf = async (ownerUserId: string) => (await listPlatformReferralPayoutDifferences(db, { limit: 10_000 }))
+    .filter((row) => row.ownerUserId === ownerUserId)
+    .map((row) => [row.monthKey, row.status, row.differenceCents]);
+  const voidPayout = (payoutId: string) => db.$transaction((tx) => voidPlatformReferralPayout(tx, { payoutId, reason: "synthetic", occurredAt: new Date() }), SERIALIZABLE);
+  const pay = async (ownerUserId: string, monthKey: string) => {
+    await batch(monthKey);
+    return (await markPaid((await payoutOf(ownerUserId, monthKey)).id)).payout;
+  };
+  /** Everything ever paid to the referrer. */
+  const paidTotal = async (ownerUserId: string) => (await db.platformReferralPayout.aggregate({ where: { ownerUserId, status: "paid" }, _sum: { finalAmountCents: true } }))._sum.finalAmountCents ?? 0;
+
+  /** NT$10 paid for `month`, then another NT$10 of commission arrives for it. */
+  async function lateAfterPaid(month: string) {
+    const owner = await createOwner();
+    await earn(owner.id, month);
+    const paid = await pay(owner.id, month);
+    const late = await earn(owner.id, month);
+    expect(await differencesOf(owner.id)).toEqual([[month, "paid", 1_000]]);
+    return { owner, late, paid };
+  }
+
+  it("adds the difference to the next month once, and leaves the paid row alone", async () => {
+    const [first, second, third] = months(3);
+    const { owner, paid } = await lateAfterPaid(first);
+    await earn(owner.id, second);
+
+    // Batching the paid month again pays nothing for it.
+    await batch(first);
+    expect(await payoutOf(owner.id, first)).toEqual(paid);
+
+    await batch(second);
+    const next = await payoutOf(owner.id, second);
+    expect(next).toMatchObject({ status: "batched", commissionAmountCents: 1_000, adjustmentAmountCents: 1_000, finalAmountCents: 2_000 });
+    expect(await differencesOf(owner.id)).toEqual([]);
+    // Reserved while batched: neither a rerun nor a later month takes it again.
+    await batch(second);
+    await batch(third);
+    expect(await payoutOf(owner.id, second)).toEqual(next);
+    expect(await db.platformReferralPayout.count({ where: { ownerUserId: owner.id, monthKey: third } })).toBe(0);
+
+    await markPaid(next.id);
+    await batch(third);
+    expect(await db.platformReferralPayout.count({ where: { ownerUserId: owner.id, monthKey: third } })).toBe(0);
+    expect(await differencesOf(owner.id)).toEqual([]);
+    expect(await payoutOf(owner.id, first)).toEqual(paid);
+    expect(await paidTotal(owner.id)).toBe(3_000);
+  });
+
+  it("creates a payout for it in a month without commission, and skips a month already batched", async () => {
+    const [first, second, third] = months(3);
+    const { owner } = await lateAfterPaid(first);
+    await batch(second);
+    expect(await payoutOf(owner.id, second)).toMatchObject({ status: "batched", commissionAmountCents: 0, adjustmentAmountCents: 1_000, finalAmountCents: 1_000 });
+
+    // More arrives while that payout is batched: it can still be paid, and the rest goes to the month after.
+    await earn(owner.id, first);
+    expect(await differencesOf(owner.id)).toEqual([[first, "paid", 1_000]]);
+    await expect(pay(owner.id, second)).resolves.toMatchObject({ status: "paid", finalAmountCents: 1_000 });
+    await expect(pay(owner.id, third)).resolves.toMatchObject({ commissionAmountCents: 0, adjustmentAmountCents: 1_000 });
+    expect(await paidTotal(owner.id)).toBe(3_000);
+    expect(await differencesOf(owner.id)).toEqual([]);
+  });
+
+  it("adds up several months, and carries what a carrying month earned late in turn", async () => {
+    const [first, second, third, fourth] = months(4);
+    const { owner } = await lateAfterPaid(first);
+    await earn(owner.id, second);
+    await db.platformReferralPayout.create({ data: { ownerUserId: owner.id, monthKey: second, commissionAmountCents: 1_000, finalAmountCents: 1_000, status: "paid", paidAt: new Date() } });
+    await earn(owner.id, second);
+    await expect(pay(owner.id, third)).resolves.toMatchObject({ adjustmentAmountCents: 2_000 });
+    await earn(owner.id, third);
+    await expect(pay(owner.id, fourth)).resolves.toMatchObject({ commissionAmountCents: 0, adjustmentAmountCents: 1_000 });
+    expect(await paidTotal(owner.id)).toBe(5_000);
+    expect(await differencesOf(owner.id)).toEqual([]);
+  });
+
+  it("goes into a later month only, never into an earlier one batched afterwards", async () => {
+    const [first, second, third] = months(3);
+    const { owner } = await lateAfterPaid(second);
+    await batch(first);
+    expect(await db.platformReferralPayout.count({ where: { ownerUserId: owner.id, monthKey: first } })).toBe(0);
+    await batch(third);
+    expect(await payoutOf(owner.id, third)).toMatchObject({ adjustmentAmountCents: 1_000 });
+  });
+
+  it("reserves it once when two months, or one month twice, are batched at the same time", async () => {
+    for (let round = 0; round < 3; round += 1) {
+      const [first, second, third] = months(3);
+      const { owner } = await lateAfterPaid(first);
+      await earn(owner.id, second);
+      await earn(owner.id, third);
+      await Promise.all([batchWithRetry(second), batchWithRetry(third), batchWithRetry(second)]);
+      const payouts = [await payoutOf(owner.id, second), await payoutOf(owner.id, third)];
+      expect(payouts.map((row) => row.status)).toEqual(["batched", "batched"]);
+      expect(payouts.reduce((sum, row) => sum + row.adjustmentAmountCents, 0)).toBe(1_000);
+      expect(payouts.reduce((sum, row) => sum + row.finalAmountCents, 0)).toBe(3_000);
+    }
+  });
+
+  it("aborts one of two overlapping reservations for different months", async () => {
+    const [first, second, third] = months(3);
+    const { owner } = await lateAfterPaid(first);
+    const overlapping = db.$transaction(async (tx) => {
+      await syncPlatformReferralPayoutsForMonth(tx, { monthKey: second });
+      await batch(third);
+    }, { ...SERIALIZABLE, timeout: 20_000 });
+    await expect(overlapping).rejects.toSatisfy(isRetryableTransactionConflict);
+    expect(await payoutOf(owner.id, third)).toMatchObject({ adjustmentAmountCents: 1_000 });
+    await batch(second);
+    expect(await db.platformReferralPayout.count({ where: { ownerUserId: owner.id, monthKey: second } })).toBe(0);
+  });
+
+  it("refuses to pay a carried amount that was refunded since, and recalculates it", async () => {
+    const [first, second] = months(2);
+    const { owner, late } = await lateAfterPaid(first);
+    await earn(owner.id, second);
+    await batch(second);
+    const { id, payoutBatchId } = await payoutOf(owner.id, second);
+    const before = await batchTotals(payoutBatchId!);
+    await refund(late, 4_000);
+
+    expect(await differencesOf(owner.id)).toEqual([[second, "batched", -400]]);
+    await expect(markPaid(id)).rejects.toMatchObject({ code: "ledger_changed" });
+    await expect(recalculate(id)).resolves.toMatchObject({ payout: { status: "pending", commissionAmountCents: 1_000, adjustmentAmountCents: 600, finalAmountCents: 1_600 } });
+    expect(await batchTotals(payoutBatchId!)).toEqual({ totalAmountCents: before.totalAmountCents - 2_000, totalCount: before.totalCount - 1 });
+
+    await refund(late, 6_000);
+    await expect(pay(owner.id, second)).resolves.toMatchObject({ commissionAmountCents: 1_000, adjustmentAmountCents: 0, finalAmountCents: 1_000 });
+    expect(await differencesOf(owner.id)).toEqual([]);
+  });
+
+  it("closes a payout that only carried a refunded amount", async () => {
+    const [first, second] = months(2);
+    const { owner, late } = await lateAfterPaid(first);
+    await batch(second);
+    await refund(late, GROSS_CENTS);
+    await recalculate((await payoutOf(owner.id, second)).id);
+    expect(await payoutOf(owner.id, second)).toMatchObject({ status: "void", finalAmountCents: 0, outcomeReason: PLATFORM_REFERRAL_PAYOUT_NOTHING_LEFT_REASON });
+    expect(await differencesOf(owner.id)).toEqual([]);
+  });
+
+  it("aborts paying a carried amount when its refund commits in between, and the other way round", async () => {
+    const [first, second] = months(2);
+    const { owner, late } = await lateAfterPaid(first);
+    await batch(second);
+    const { id } = await payoutOf(owner.id, second);
+    const paying = db.$transaction(async (tx) => {
+      await markPlatformReferralPayoutPaid(tx, { payoutId: id, reference: "synthetic-transfer", paidAt: new Date() });
+      await refund(late, 4_000);
+    }, { ...SERIALIZABLE, timeout: 20_000 });
+    await expect(paying).rejects.toSatisfy(isRetryableTransactionConflict);
+    await expect(markPaid(id)).rejects.toMatchObject({ code: "ledger_changed" });
+
+    await recalculate(id);
+    await batch(second);
+    const reversing = db.$transaction(async (tx) => {
+      await applyPlatformReferralRefund(tx, {
+        paymentTransactionId: late.transactionId, providerName: "payuni", eventIdentity: "synthetic", refundAmountCents: 6_000, isFullRefund: true, occurredAt: new Date(),
+      });
+      await markPaid(id);
+    }, { ...SERIALIZABLE, timeout: 20_000 });
+    await expect(reversing).rejects.toSatisfy(isRetryableTransactionConflict);
+    expect(await payoutOf(owner.id, second)).toMatchObject({ status: "paid", finalAmountCents: 600 });
+  });
+
+  it("does not take an overpaid month out of a later payout", async () => {
+    const [first, second] = months(2);
+    const owner = await createOwner();
+    const original = await earn(owner.id, first);
+    await pay(owner.id, first);
+    await refund(original, GROSS_CENTS);
+    await earn(owner.id, second);
+    await expect(pay(owner.id, second)).resolves.toMatchObject({ commissionAmountCents: 1_000, adjustmentAmountCents: 0, finalAmountCents: 1_000 });
+    expect(await differencesOf(owner.id)).toEqual([[first, "paid", -1_000]]);
+  });
+
+  it("names a carried amount refunded after it was paid as an overpayment of that payout", async () => {
+    const [first, second] = months(2);
+    const { owner, late } = await lateAfterPaid(first);
+    await pay(owner.id, second);
+    await refund(late, GROSS_CENTS);
+    expect(await differencesOf(owner.id)).toEqual([[second, "paid", -1_000]]);
+    expect(await payoutOf(owner.id, second)).toMatchObject({ status: "paid", finalAmountCents: 1_000 });
+  });
+
+  it("voiding a payout cancels its own month only; the carried amount goes to a later month", async () => {
+    const [first, second, third] = months(3);
+    const { owner } = await lateAfterPaid(first);
+    await earn(owner.id, second);
+    await batch(second);
+    await voidPayout((await payoutOf(owner.id, second)).id);
+    expect(await differencesOf(owner.id)).toEqual([[first, "paid", 1_000]]);
+
+    await batch(second);
+    expect(await payoutOf(owner.id, second)).toMatchObject({ status: "void", finalAmountCents: 2_000 });
+    await expect(pay(owner.id, third)).resolves.toMatchObject({ commissionAmountCents: 0, adjustmentAmountCents: 1_000 });
+    expect(await paidTotal(owner.id)).toBe(2_000);
+  });
+});

@@ -1,6 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Joins the text between tags, so a sentence split by markup can be matched whole.
+function visibleText(markup: string) {
+  return markup.split(/<[^>]*>/u).join("");
+}
+
 const mocks = vi.hoisted(() => ({
   findMany: vi.fn(),
   subscriptionFindFirst: vi.fn(),
@@ -47,6 +52,7 @@ const plans = [
     includedEvents: 10,
     includedAffiliates: 50,
     includedStorageMinutes: 1200,
+    includedEmails: 10_000,
     includedCredits: 500,
     paymentServiceFeeCents: 300,
     transactionFeeRateBps: 250,
@@ -66,6 +72,7 @@ const plans = [
     includedEvents: 5,
     includedAffiliates: 20,
     includedStorageMinutes: 600,
+    includedEmails: 0,
     includedCredits: 200,
     paymentServiceFeeCents: 100,
     transactionFeeRateBps: 300,
@@ -209,10 +216,10 @@ describe("/billing/plans route", () => {
     expect(ready).toContain("NT$2");
     expect(ready).toContain("NT$3");
     expect(ready).not.toContain("設定尚未通過檢查");
-    mocks.findMany.mockResolvedValue([{ ...plans[0], code: "starter", monthlyPriceCents: 248000 }]);
+    mocks.findMany.mockResolvedValue([{ ...plans[0], code: "starter", monthlyPriceCents: 298000 }]);
     const blocked = renderToStaticMarkup(await BillingPlansPage({}));
     expect(blocked).toContain("設定尚未通過檢查");
-    expect(blocked).not.toContain("NT$2,480");
+    expect(blocked).not.toContain("NT$2,980");
   });
 
   it("hides an existing production payment form when the staging test switch is closed", async () => {
@@ -281,6 +288,9 @@ describe("/billing/plans route", () => {
     expect(html).toContain("100 小時 / 月");
     expect(html).toContain("10 場 / 月");
     expect(html).toContain("50 人");
+    expect(html).toMatch(/內含寄信<\/span><b[^>]*>10,000 封 \/ 月<\/b>/u);
+    expect(html).toMatch(/金流手續費<\/span><b[^>]*>由統一金流收取<\/b>/u);
+    for (const cancelled of ["平台金流月費", "交易服務費", "管理費", "2.5%"]) expect(html).not.toContain(cancelled);
     expect(html).not.toContain("停售方案");
     expect(html).not.toContain("已停止銷售的方案");
     expect(html).not.toContain("RETIRED");
@@ -294,16 +304,66 @@ describe("/billing/plans route", () => {
   });
 
   it("marks the active subscription and does not render another purchase action", async () => {
-    mocks.subscriptionFindFirst.mockResolvedValue({
-      id: "subscription-current",
-      planId: "plan-active",
-      plan: plans[0],
-    });
+    mocks.subscriptionFindFirst.mockImplementation(async (query) => (query.where?.status === "active"
+      ? { id: "subscription-current", planId: "plan-active", plan: plans[0] }
+      : null));
 
     const html = renderToStaticMarkup(await BillingPlansPage({}));
 
     expect(html).toContain("目前方案");
     expect(html).not.toContain("變更方案");
+    expect(html).not.toContain("取消更換");
+  });
+
+  describe("a cheaper plan from next month (A22-03)", () => {
+    const team = { ...plans[0]!, id: "plan-team", code: "TEAM", name: "Team / Pro", monthlyPriceCents: 1_280_000 };
+    const checkoutForm = (planId: string) => `action="/api/billing/plans/select" method="post"><input type="hidden" name="_csrf" value="csrf-test-token"/><input type="hidden" name="planId" value="${planId}"/>`;
+    const current = (scheduled: object | null, plan: object = team) => mocks.subscriptionFindFirst.mockImplementation(async (query) => {
+      if (query.where?.status === "scheduled") return scheduled;
+      return query.where?.status === "active" ? { id: "subscription-current", planId: "plan-team", plan } : null;
+    });
+    beforeEach(() => { mocks.findMany.mockResolvedValue([plans[0], team, { ...team, id: "plan-business", name: "Business", monthlyPriceCents: 2_000_000 }]); });
+
+    it("offers no payment for the cheaper plan, and the normal checkout for a dearer one", async () => {
+      current(null);
+      const html = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(html).not.toContain(checkoutForm("plan-active"));
+      expect(html).toContain('name="planId" value="plan-active"/><input type="hidden" name="shownMonthlyPriceCents" value="9900"/><input type="hidden" name="shownStartsAt"');
+      expect(html).toContain(checkoutForm("plan-business"));
+      expect(html).not.toContain("取消更換");
+    });
+
+    it("keeps the normal checkout while the current plan costs nothing", async () => {
+      current(null, { ...team, monthlyPriceCents: 0 });
+      expect(renderToStaticMarkup(await BillingPlansPage({}))).toContain(checkoutForm("plan-active"));
+    });
+
+    it("shows the scheduled plan next to the current one; only the owner can take it back", async () => {
+      current({ startedAt: new Date("2099-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
+      const owner = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(visibleText(owner)).toContain("1 月 1 日起改成 Starter");
+      expect(owner).toContain("取消更換");
+      expect(mocks.subscriptionFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { vendorId: "vendor-current", status: "scheduled" } }));
+
+      mocks.requireVendorFinance.mockResolvedValue({ vendor: { betaFeatureGrants: ["billing"], id: "vendor-current" }, member: { id: "member-accountant", role: "accountant", status: "active" } });
+      const accountant = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(visibleText(accountant)).toContain("1 月 1 日起改成 Starter");
+      expect(accountant).not.toContain("取消更換");
+      expect(accountant).not.toContain('name="planId"');
+    });
+
+    it("offers no way back once the month of the change has begun", async () => {
+      current({ startedAt: new Date("2020-01-01T00:00:00.000Z"), plan: { name: "Starter" } });
+      const html = renderToStaticMarkup(await BillingPlansPage({}));
+      expect(visibleText(html)).toContain("1 月 1 日起改成 Starter");
+      expect(html).not.toContain("取消更換");
+    });
+
+    it("says that the change already started when 取消更換 came too late", async () => {
+      current(null);
+      const html = renderToStaticMarkup(await BillingPlansPage({ searchParams: Promise.resolve({ status: "plan_started" }) }));
+      expect(html).toContain("方案已經更換，來不及取消。");
+    });
   });
 
   it("allows non-owners to view prices but not change the subscription", async () => {
@@ -373,6 +433,12 @@ describe("/billing/plans route", () => {
     }));
   });
 
+  it("shows a plan without an email limit as 不限", async () => {
+    mocks.findMany.mockResolvedValue([{ ...plans[0], includedEmails: 0 }]);
+
+    expect(renderToStaticMarkup(await BillingPlansPage({}))).toMatch(/內含寄信<\/span><b[^>]*>不限<\/b>/u);
+  });
+
   it("does not show a self-serve referrer's name on the plan page (m-3)", async () => {
     mocks.cookies.mockResolvedValue({ get: () => ({ value: "click-platform-1" }) });
     mocks.platformReferralClickFindUnique.mockResolvedValue(referralClick({ code: "k7p3mx9qrt", selfServeOwnerUserId: "user-referrer" }));
@@ -411,7 +477,7 @@ describe("/billing/plans route", () => {
   it.each([
     ["the signed-in user's own code", "user-owner", []],
     ["a code owned by a finance role of this vendor", "user-accountant", [{ id: "member-accountant" }]],
-  ])("does not carry %s into checkout", async (_label, ownerUserId, memberships) => {
+  ])("shows the list price and nothing about a referral for %s (A22-01)", async (_label, ownerUserId, memberships) => {
     mocks.requireVendorFinance.mockResolvedValue({
       vendor: { betaFeatureGrants: ["courses", "billing", "funnel_binding", "consultation_booking", "browser_live", "danmaku"], id: "vendor-current" },
       member: { role: "owner" },
@@ -422,7 +488,10 @@ describe("/billing/plans route", () => {
 
     const html = renderToStaticMarkup(await BillingPlansPage({}));
 
-    expect(html).toContain("這是你自己");
+    expect(html).not.toContain("推薦");
+    expect(html).not.toContain("第一期");
+    expect(html).toContain("NT$99");
+    expect(html).toContain('name="shownFirstPaymentCents" value="9900"');
     expect(html).not.toContain("selfcode22");
     expect(html).not.toContain("click-self-1");
   });

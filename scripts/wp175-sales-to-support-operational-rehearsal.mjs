@@ -9,8 +9,8 @@ const fixturesPath = resolve(root, "scripts/wp175-sales-to-support-operational-r
 const receiptPath = resolve(root, ".ai-team/reports/wp175-sales-to-support-operational-rehearsal-receipt.json");
 
 const requiredPlanSignals = [
-  "平台月費", "內含播放", "內含活動", "內含推廣者", "儲存額度",
-  "平台金流月費", "交易服務費", "超額：", "待付款交易",
+  "平台只收月費與超量費", "內含播放", "內含活動", "內含推廣者", "儲存額度",
+  "內含寄信", "金流手續費", "超額：", "待付款交易",
 ];
 const forbiddenReceiptKeys = /^(?:email|name|token|cookie|secret|password|card|payload|authorization|environmentValue)$/i;
 

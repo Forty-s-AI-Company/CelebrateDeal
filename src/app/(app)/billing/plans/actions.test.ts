@@ -88,6 +88,8 @@ const previousSubscription = {
   billingCycleDay: 8,
   status: "active",
   startedAt: new Date("2026-07-01T00:00:00.000Z"),
+  // Cheaper than `plan`: choosing `plan` is an upgrade, paid at once.
+  plan: { id: "plan-basic", code: "BASIC", monthlyPriceCents: 9900 },
 };
 
 const createdSubscription = {
@@ -391,8 +393,10 @@ describe("selectBillingPlanAction", () => {
       where: { id: plan.id },
     });
     expect(mocks.subscriptionFindMany).toHaveBeenCalledWith({
-      where: { vendorId: "vendor-current", status: "active" },
+      // The current plan, and a cheaper one that may start with this month (A22-03).
+      where: { vendorId: "vendor-current", status: { in: ["active", "scheduled"] } },
       orderBy: { startedAt: "desc" },
+      include: { plan: true },
     });
     expect(mocks.subscriptionUpdateMany).toHaveBeenCalledWith({
       where: { vendorId: "vendor-current", status: { in: ["pending_payment", "payment_failed"] } },

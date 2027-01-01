@@ -6,10 +6,11 @@ import { EMAIL_SUPPRESSION_RECIPIENT_REQUEST_REASON } from "@/lib/email-suppress
 import { EMAIL_DELIVERY_QUERY_MAX_LENGTH } from "@/lib/email-delivery-operations-contract";
 import { formatDateTime } from "@/lib/format";
 import {
-  dailyLimitReleasedCode,
-  isDailyLimitDeferredCode,
+  isLimitDeferredCode,
+  isMonthlyLimitResumedCode,
+  limitReleasedCode,
   loadEmailDailyUsage,
-  parseDailyLimitReleasedCode,
+  parseLimitReleasedCode,
   RECIPIENT_LIMIT_RELEASES_PER_MAILBOX_PER_VENDOR_DAILY,
   RECIPIENT_LIMIT_RELEASES_PER_VENDOR_DAILY,
   REGISTRATION_VERIFICATION_RECIPIENT_LIMIT_CODE,
@@ -17,7 +18,6 @@ import {
   type EmailDailyLimitPolicy,
   type EmailDailyUsage,
 } from "@/lib/email-delivery-limits";
-import { DELAYED_STEP_EMAIL_TRIGGERS } from "@/lib/automation-email-trigger";
 
 export const EMAIL_DELIVERY_PAGE_SIZE = 25;
 export { EMAIL_DELIVERY_QUERY_MAX_LENGTH };
@@ -264,7 +264,9 @@ export function canManuallyRequeueEmailDelivery(status: string, lastErrorCode: s
   // WO-B10 review R-m2: mail the daily limit deferred already has its send
   // time; requeueing it would either be deferred again or, measured from its
   // creation, be replaced as too old. The log shows when it will go out.
-  if (isDailyLimitDeferredCode(lastErrorCode)) return false;
+  // The same goes for mail the monthly limit holds, or let go and that now
+  // waits its turn (A22-02).
+  if (isLimitDeferredCode(lastErrorCode) || isMonthlyLimitResumedCode(lastErrorCode)) return false;
   if (status === "failed") return true;
   if (status !== "exhausted") return false;
   // provider_rejected can represent either a permanent 4xx or a transient
@@ -314,11 +316,10 @@ export async function requeueEmailDelivery(input: {
       return { status: "ineligible" as const };
     }
 
-    // Review R-m1: a sequence or delayed automation e-mail the daily limit
-    // held is as old as its release, here and after the requeue.
-    const released = DELAYED_STEP_EMAIL_TRIGGERS.includes(candidate.trigger as (typeof DELAYED_STEP_EMAIL_TRIGGERS)[number])
-      ? parseDailyLimitReleasedCode(candidate.lastErrorCode)
-      : null;
+    // Review R-m1: a sequence or delayed automation e-mail a limit held is as
+    // old as its release, here and after the requeue. Only released mail
+    // carries the marker (deliveryLimitRelease).
+    const released = parseLimitReleasedCode(candidate.lastErrorCode);
     const snapshotCandidate = released && released.releasedAt > candidate.createdAt
       ? { ...candidate, createdAt: released.releasedAt }
       : candidate;
@@ -372,7 +373,7 @@ export async function requeueEmailDelivery(input: {
         nextAttemptAt: now,
         claimedAt: null,
         failedAt: null,
-        lastErrorCode: released ? dailyLimitReleasedCode(released.releasedAt) : null,
+        lastErrorCode: released ? limitReleasedCode(released) : null,
         manualRetryCount: { increment: 1 },
         lastManualRetryAt: now,
       },

@@ -424,10 +424,10 @@ describe("the payout check of a lock follows the month's collection mode", { tim
 describe("ended months without a settlement are listed until someone settles them", { timeout: 60_000 }, () => {
   // Months no other test uses, so the page's list is never cut off by other merchants.
   const FEBRUARY = "2024-02", MARCH = "2024-03", APRIL = "2024-04", MAY = "2024-05";
-  const NOTHING = { paymentCount: 0, grossAmountCents: 0, refundCount: 0, refundAmountCents: 0, carriedInCents: 0 };
+  const NOTHING = { paymentCount: 0, grossAmountCents: 0, refundCount: 0, refundAmountCents: 0, carriedInCents: 0, courseShareReturnedCents: 0 };
 
-  const money = ({ monthKey, paymentCount, grossAmountCents, refundCount, refundAmountCents, carriedInCents }: typeof NOTHING & { monthKey: string }) =>
-    ({ monthKey, paymentCount, grossAmountCents, refundCount, refundAmountCents, carriedInCents });
+  const money = ({ monthKey, paymentCount, grossAmountCents, refundCount, refundAmountCents, carriedInCents, courseShareReturnedCents }: typeof NOTHING & { monthKey: string }) =>
+    ({ monthKey, paymentCount, grossAmountCents, refundCount, refundAmountCents, carriedInCents, courseShareReturnedCents });
 
   async function lists(t: Tenant, now: string) {
     const { rows } = await readMonthsWithoutSettlement(db, new Date(now));

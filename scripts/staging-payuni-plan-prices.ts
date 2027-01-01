@@ -97,6 +97,7 @@ export async function runStagingPlanPriceChange(db: PrismaClient, env: NodeJS.Pr
             includedCredits: source.includedCredits,
             includedEvents: source.includedEvents,
             includedAffiliates: source.includedAffiliates,
+            includedEmails: source.includedEmails,
             overageCreditCostCents: source.overageCreditCostCents,
             overflowWatchHourPriceCents: source.overflowWatchHourPriceCents,
             overflowEventUnitPriceCents: source.overflowEventUnitPriceCents,

@@ -498,7 +498,7 @@ test("active member is denied billing settlements before tenant query or MFA", a
       page.getByRole("heading", { name: "月結", exact: true }),
     ).toHaveCount(0);
     for (const deniedText of [
-      "平台金流與自帶金流共用同一套結算報表，平台交易費、金流手續費與應撥款金額分開追溯。",
+      "平台金流與自帶金流共用同一套結算報表，金流手續費與應撥款金額分開追溯。",
       "本期成交額",
       "平台費用",
       "金流手續費",

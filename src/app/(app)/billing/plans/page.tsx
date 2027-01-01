@@ -23,6 +23,9 @@ import { BillingPlanCheckoutForm } from "@/components/billing-plan-checkout-form
 import { payUniStagingPlanRetryPermit, payUniStagingPlanTestAllowed, payUniStagingPlanTestAvailability, PAYUNI_PRODUCTION_UPP_URL } from "@/lib/payuni-staging-plan-test";
 import { requireFeatureOrNotFound } from "@/lib/feature-gates";
 import { openPlanSupersededPayments } from "@/lib/platform-payment-work-items";
+import { isPlanDowngrade, nextPlanMonthStart } from "@/lib/plan-downgrade";
+import { SCHEDULED_PLAN_STATUS } from "@/lib/scheduled-plan-change";
+import { CheaperPlanForm, PlanStartedNotice, ScheduledPlanNotice } from "./scheduled-plan";
 
 function formatPlanCurrency(cents: number) {
   return formatCurrency(cents);
@@ -150,11 +153,14 @@ async function loadPlatformReferralPresentation(
   };
 }
 
-/** What the merchant should know about the referral link they used; null when there is nothing to say. */
+/**
+ * What the merchant should know about the referral link they used; null when
+ * there is nothing to say. Their own link ("self") changes nothing: the page
+ * shows the list price without a word about the referral (A22-01).
+ */
 function referralMessage({ status, discountBps }: PlatformReferralPresentation) {
   switch (status) {
     case "recorded": return `你是透過朋友的推薦連結來的。${discountBps > 0 ? "第一次購買的第一期有折扣。" : ""}`;
-    case "self": return "這是你自己（或你的商家負責帳務的成員）的推薦連結。自己購買方案不算推薦，方案可以照常選購。";
     case "expired": return "推薦連結已過期或已停用。要使用推薦，請再點一次朋友給你的推薦連結。";
     case "ineligible": return "推薦只算第一次購買。你的商家已經買過平台方案，方案可以照常選購。";
     case "used": return "這個推薦連結已經用在另一筆購買。要使用推薦，請再點一次朋友給你的推薦連結。";
@@ -172,7 +178,7 @@ function planDiscountBps(plan: BillingPlan, presentation: PlatformReferralPresen
   return plan.id === WP4_SANDBOX_FIXTURE.planId ? 0 : presentation.discountBps;
 }
 
-/** "第一期 95 折：NT$2,356（原價 NT$2,480），之後每月 NT$2,480"; nothing without a discount. */
+/** "第一期 95 折：NT$2,831（原價 NT$2,980），之後每月 NT$2,980"; nothing without a discount. */
 function FirstPaymentDiscount({ plan, discountBps }: { plan: Pick<BillingPlan, "isActive" | "monthlyPriceCents">; discountBps: number }) {
   const discountedCents = firstPaymentCents(plan, discountBps);
   if (discountedCents === plan.monthlyPriceCents) return null;
@@ -249,7 +255,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   const transactionId = queryValue(query.transactionId);
   const referralPresentationPromise = loadPlatformReferralPresentation({ userId, vendorId: vendor.id });
   const livePreview = process.env.VERCEL_ENV === "preview" && process.env.PAYUNI_ENV === "production";
-  const [plans, currentSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount, paymentsNeedingPlatform] = await Promise.all([
+  const [plans, currentSubscription, scheduledSubscription, pendingCheckout, csrfToken, referralPresentation, unresolvedCount, paymentsNeedingPlatform] = await Promise.all([
     getDb().billingPlan.findMany({
       where: livePreview ? {
         OR: [
@@ -262,6 +268,11 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
     getDb().vendorSubscription.findFirst({
       where: { vendorId: vendor.id, status: "active" },
       include: { plan: true },
+      orderBy: { startedAt: "desc" },
+    }),
+    getDb().vendorSubscription.findFirst({
+      where: { vendorId: vendor.id, status: SCHEDULED_PLAN_STATUS },
+      select: { startedAt: true, plan: { select: { name: true } } },
       orderBy: { startedAt: "desc" },
     }),
     loadPendingPlanCheckout(vendor.id, transactionId, canManageBilling),
@@ -279,10 +290,13 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
   const checkout = pendingCheckout;
   const formAction = checkout?.mode === "form_post" ? allowedPaymentUrl(checkout.formAction) : null;
   const checkoutUrl = checkout?.mode === "redirect" ? allowedPaymentUrl(checkout.checkoutUrl) : null;
+  const nextMonth = nextPlanMonthStart(new Date());
+  // A22-03: a cheaper plan starts next month, without a payment or a first-purchase discount.
+  const startsNextMonth = (plan: BillingPlan) => isPlanDowngrade(plan, currentSubscription);
 
   return (
     <>
-       <PageHeader title="方案" description="平台月費、包含用量與服務費分開計算；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
+       <PageHeader title="方案" description="平台只收月費與超量費；影片服務包含額度用完後會暫停新播放，目前不會自動超額扣款。" />
       {canManageBilling ? <div className="mb-4"><StepUpMfaNotice status={recentMfaStatus(finance)} nextPath="/billing/plans" operation="選擇付費方案" /></div> : null}
       <PaymentsNeedingPlatformNotice payments={paymentsNeedingPlatform} />
       {status === "paid" ? (
@@ -295,6 +309,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
           方案已更新，新的月費與額度會套用到既有月結流程。
         </p>
       ) : null}
+      <PlanStartedNotice status={status} />
       {status === "current" ? (
         <p role="status" className="mb-4 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-800">
           這已經是目前方案，沒有建立重複訂閱。
@@ -333,6 +348,7 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
       <Card className="mb-4 bg-blue-50/60">
         <p className="text-sm font-medium text-slate-600">目前方案</p>
         <p className="mt-1 text-xl font-semibold text-slate-950">{currentSubscription?.plan.name ?? "尚未選擇"}</p>
+        <ScheduledPlanNotice csrfToken={csrfToken} scheduled={scheduledSubscription} canCancel={canManageBilling} />
         <p className="mt-1 text-sm text-slate-500">
           平台方案付款會建立一筆綁定方案的待付款交易；收到可信的已付款通知前，不會啟用新方案。
         </p>
@@ -362,14 +378,14 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <Badge tone={plan.isActive ? "blue" : "gray"}>{plan.isActive ? plan.code : plan.code.replace("staging-payuni-", "")}</Badge>
             </div>
             <p className="text-3xl font-bold text-slate-950">{formatPlanCurrency(plan.monthlyPriceCents)}</p>
-            {currentSubscription?.planId === plan.id ? null : <FirstPaymentDiscount plan={plan} discountBps={planDiscountBps(plan, referralPresentation)} />}
+            {currentSubscription?.planId === plan.id || startsNextMonth(plan) ? null : <FirstPaymentDiscount plan={plan} discountBps={planDiscountBps(plan, referralPresentation)} />}
             <div className="grid gap-2 text-sm text-slate-600">
               <PlanRow label="內含播放" value={`${Math.round(plan.includedStreamMinutes / 60).toLocaleString()} 小時 / 月`} />
               <PlanRow label="內含活動" value={`${plan.includedEvents.toLocaleString()} 場 / 月`} />
               <PlanRow label="內含推廣者" value={`${plan.includedAffiliates.toLocaleString()} 人`} />
               <PlanRow label="儲存額度" value={`${plan.includedStorageMinutes.toLocaleString()} 分鐘`} />
-              <PlanRow label="平台金流月費" value={formatPlanCurrency(plan.paymentServiceFeeCents)} />
-              <PlanRow label="交易服務費" value={`${plan.transactionFeeRateBps / 100}%`} />
+              <PlanRow label="內含寄信" value={plan.includedEmails > 0 ? `${plan.includedEmails.toLocaleString()} 封 / 月` : "不限"} />
+              <PlanRow label="金流手續費" value="由統一金流收取" />
             </div>
             <div className="rounded-lg bg-white p-3 text-xs text-slate-500 shadow-sm">
               <p>超額：影片服務包含額度用完後暫停新播放；月結帳單會依實際用量產生，目前未啟用自動超額扣款。</p>
@@ -379,6 +395,8 @@ export default async function BillingPlansPage({ searchParams }: BillingPlansPag
               <button type="button" disabled className="inline-flex h-10 w-full items-center justify-center rounded-md bg-slate-200 px-4 text-sm font-semibold text-slate-600">
                 目前方案
               </button>
+            ) : canManageBilling && currentSubscription && startsNextMonth(plan) ? (
+              <CheaperPlanForm csrfToken={csrfToken} plan={plan} currentPlanName={currentSubscription.plan.name} startsAt={nextMonth} />
             ) : canManageBilling ? (
               <BillingPlanCheckoutForm
                 csrfToken={csrfToken}

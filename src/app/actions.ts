@@ -103,6 +103,7 @@ import { refundReturnPath, refundReturnPathWithError, refundReturnPathWithSucces
 import { payUniRefundErrorCode } from "@/lib/payuni-refund-outcome";
 import { applyPlatformBillingRefund, InvoiceRefundProjectionError, platformBillingRefundAudit } from "@/lib/platform-billing-refund";
 import { applyPlatformSubscriptionRefundProjection, PlatformSubscriptionRefundProjectionError } from "@/lib/platform-subscription-refund";
+import { alertDuePlanResult, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
 import { paymentProviderAllowedInRuntime } from "@/lib/payment-providers/runtime-policy";
 
 function text(formData: FormData, key: string, fallback = "") {
@@ -1738,10 +1739,13 @@ export async function refundPaymentTransactionAction(formData: FormData) {
     redirect(refundReturnPathWithError(returnPath, "refund_provider_unsupported"));
   }
 
+  // A22-03: alerted after the commit; each attempt starts again.
+  const planAlerts: PlanScheduleAlert[] = [];
   const { transaction, updated, postRefund } = await (async () => {
     for (let attempt = 1; attempt <= REFUND_TRANSACTION_MAX_ATTEMPTS; attempt += 1) {
       try {
         return await db.$transaction(async (tx) => {
+          planAlerts.length = 0;
           const transaction = await tx.paymentTransaction.findUnique({ where: { id } });
           if (!transaction) throw new RefundValidationError();
           if (transaction.status !== "paid" && transaction.status !== "partially_refunded") {
@@ -1826,7 +1830,7 @@ export async function refundPaymentTransactionAction(formData: FormData) {
           });
           // A21-11: the plan, the referral commission and the invoice of a
           // payment made to the platform, by the PayUni refund's own functions.
-          await applyPlatformSubscriptionRefundProjection(tx, updated, refundOccurredAt);
+          await applyPlatformSubscriptionRefundProjection(tx, updated, refundOccurredAt, planAlerts);
           const billingRefund = await applyPlatformBillingRefund(tx, {
             payment: updated,
             eventIdentity: `refund:${refund.id}`,
@@ -1866,5 +1870,6 @@ export async function refundPaymentTransactionAction(formData: FormData) {
 
   // After commit: invoice void/allowance never undoes the committed refund.
   await applyPostRefundAfterCommit(db, postRefund);
+  planAlerts.forEach(alertDuePlanResult);
   await finishRefundAction({ transaction, updated, actor: { id: member.id, label: member.role }, returnPath });
 }

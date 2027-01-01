@@ -19,7 +19,6 @@ vi.mock("@/lib/finance-step-up", () => ({
 }));
 
 import { lockSettlementAction } from "@/app/actions";
-import { recordCoursePayoutOutcomeAction } from "@/app/actions/course-payout-actions";
 import { generateSettlementForVendor } from "@/lib/billing-cycle";
 import { getDb } from "@/lib/db";
 import { PaymentWebhookPayload, processPaymentWebhook } from "@/lib/payment-webhooks";
@@ -317,7 +316,7 @@ describe("a payment booked while its month is being locked (A20-11)", { timeout:
 });
 
 describe("course payouts of a late payment (A20-11)", { timeout: 60_000 }, () => {
-  it("joins the recipient's next payout and leaves the locked month's payout payable", async () => {
+  it("joins the teacher's next month and never changes a locked month (A22-06)", async () => {
     const t = await tenant("course");
     const key = randomUUID();
     const team = await db.salesTeam.create({ data: { vendorId: t.id, name: "合成團隊", slug: `a2011-${key}` } });
@@ -331,31 +330,25 @@ describe("course payouts of a late payment (A20-11)", { timeout: 60_000 }, () =>
       },
     });
     const metadata = { productId: product.id, coursePolicySnapshot: { productId: product.id, contentOwnerMembershipId: teacher.id, promoterShareBps: 2_000, policyVersion: product.coursePolicyVersion } };
-    const payoutOf = (monthKey: string) => db.coursePayout.findUnique({
-      where: { vendorId_recipientMembershipId_monthKey: { vendorId: t.id, recipientMembershipId: teacher.id, monthKey } },
-    });
-    const pay = async (monthKey: string) => {
-      const form = new FormData();
-      form.set("id", (await payoutOf(monthKey))!.id);
-      form.set("status", "paid");
-      form.set("outcomeReference", `synthetic-${monthKey}`);
-      return redirectOf(() => recordCoursePayoutOutcomeAction(form));
-    };
-
+    const payoutOf = (monthKey: string) => db.coursePayout.findFirst({ where: { vendorId: t.id, recipientMembershipId: teacher.id, monthKey } });
     await sale(t, 10_000, "2026-07-10T00:00:00.000Z", { metadata });
     await lockMonth(t, JULY);
-    await expect(payoutOf(JULY)).resolves.toMatchObject({ status: "pending", finalAmountCents: 10_000 });
+    const july = await payoutOf(JULY);
+    // The teacher's share is part of the merchant payout; the platform never pays it again.
+    expect(july).toMatchObject({ recipientRole: "content_owner", payer: "settlement", status: "pending", finalAmountCents: 10_000 });
     const late = await sale(t, 20_000, "2026-07-31T15:00:00.000Z", { metadata });
-    await expect(pay(JULY)).resolves.toBe("/admin/billing/course-payouts");
 
     await refund(t, late.payment, "partially_refunded", 5_000);
     setNow("2026-09-05T04:00:00.000Z");
     await lockMonth(t, AUGUST);
-    await expect(payoutOf(AUGUST)).resolves.toMatchObject({ status: "pending", finalAmountCents: 15_000, grossSalesAmountCents: 20_000 });
-    // A refund after that lock still lowers the pending payout that holds the payment.
+    const august = await payoutOf(AUGUST);
+    expect(august).toMatchObject({ status: "pending", finalAmountCents: 15_000, grossSalesAmountCents: 20_000 });
+    // A refund after that lock belongs to the month it is booked in.
     await refund(t, late.payment, "partially_refunded", 5_000);
-    await expect(payoutOf(AUGUST)).resolves.toMatchObject({ status: "pending", finalAmountCents: 10_000 });
-    await expect(pay(AUGUST)).resolves.toBe("/admin/billing/course-payouts");
-    await expect(payoutOf(JULY)).resolves.toMatchObject({ status: "paid", finalAmountCents: 10_000 });
+    setNow("2026-10-05T04:00:00.000Z");
+    await lockMonth(t, SEPTEMBER);
+    await expect(payoutOf(SEPTEMBER)).resolves.toMatchObject({ status: "pending", finalAmountCents: -5_000 });
+    await expect(payoutOf(AUGUST)).resolves.toEqual(august);
+    await expect(payoutOf(JULY)).resolves.toEqual(july);
   });
 });

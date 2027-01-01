@@ -93,6 +93,7 @@
 | --- | --- | --- |
 | 佣金／出款 | `recordAffiliatePayoutOutcomeAction`、`saveMerchantAffiliatePayoutPolicyAction` | `two-tenant-actions.db.test.ts`（#464） |
 | 佣金 | `saveMerchantAffiliatePolicyAction` | lib db `merchant-affiliate-policy.db.test.ts` |
+| 佣金 | `dismissAffiliateCommissionVoidNoticeAction`（關閉別家商家的作廢通知：與不存在的 ID 相同，不寫資料） | `affiliate-commission-notice-actions.db.test.ts` |
 | 佣金 | `setTeamMembershipAffiliateAction` | `team-membership-affiliate-binding.db.test.ts` |
 | 佣金 | `submitAffiliatePayeeProfileAction`、`createAffiliateRemunerationQuoteAction`、`signAffiliateRemunerationQuoteAction`、`approveAffiliatePayeeProfileAction` | lib db `affiliate-remuneration.db.test.ts` |
 | 金流 | `saveVendorPayoutAccountAction` | `billing/payouts/actions.db.test.ts` |

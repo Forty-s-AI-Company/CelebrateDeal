@@ -1,5 +1,6 @@
 import { applyPlatformBillingRefund, platformBillingRefundAudit } from "@/lib/platform-billing-refund";
 import { applyPlatformSubscriptionRefundProjection } from "@/lib/platform-subscription-refund";
+import { alertDuePlanResult, type PlanScheduleAlert } from "@/lib/scheduled-plan-change";
 import { randomBytes } from "node:crypto";
 import { Prisma, type PaymentTransaction, type PrismaClient } from "@prisma/client";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
@@ -172,6 +173,8 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
       : { disposition: "provider_request_rejected", category };
   }
 
+  // A22-03: alerted after the commit; each attempt starts again.
+  const planAlerts: PlanScheduleAlert[] = [];
   let completion: {
     transaction: PaymentTransaction;
     eventType: PostRefundEventType;
@@ -183,6 +186,7 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
     for (let attempt = 1; attempt <= MAX_COMPLETION_ATTEMPTS && !completion; attempt += 1) {
       try {
         completion = await input.db.$transaction(async (tx) => {
+          planAlerts.length = 0;
           // A8-03: the same rules as before the provider call, against what
           // changed meanwhile; this reservation is the one being booked.
           const currentTransaction = await assertPayUniRefundBookable(tx, { ...eligibility, ownReservationId: reserved.refundId });
@@ -265,7 +269,7 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
             trustedCheckoutMetadata: currentTransaction.metadata,
             occurredAt: refundOccurredAt,
           });
-          await applyPlatformSubscriptionRefundProjection(tx, transaction, refundOccurredAt);
+          await applyPlatformSubscriptionRefundProjection(tx, transaction, refundOccurredAt, planAlerts);
           // A21-03: the referral commission and invoice of a platform payment.
           const billingRefund = await applyPlatformBillingRefund(tx, {
             payment: transaction,
@@ -330,6 +334,7 @@ export async function executePayUniRefund(input: PayUniRefundExecutionInput): Pr
     return { disposition: "completion_pending_reconciliation" };
   }
   if (!completion) return { disposition: "completion_pending_reconciliation" };
+  planAlerts.forEach(alertDuePlanResult);
 
   // After commit, exactly like the webhook path: invoice void/allowance never
   // rolls back or hides the completed refund.

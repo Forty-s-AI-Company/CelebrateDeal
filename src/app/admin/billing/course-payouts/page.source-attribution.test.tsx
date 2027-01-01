@@ -3,13 +3,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   requireFinanceAdmin: vi.fn(),
+  readPromoterBalances: vi.fn(),
   coursePayoutFindMany: vi.fn(),
+  teamMembershipFindMany: vi.fn(),
   recordCoursePayoutOutcomeAction: vi.fn(),
 }));
 
 vi.mock("@/lib/auth", () => ({ requireFinanceAdmin: mocks.requireFinanceAdmin }));
+vi.mock("@/lib/course-promoter-balance", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/course-promoter-balance")>()), readPromoterBalances: mocks.readPromoterBalances,
+}));
 vi.mock("@/lib/db", () => ({
-  getDb: () => ({ coursePayout: { findMany: mocks.coursePayoutFindMany } }),
+  getDb: () => ({ coursePayout: { findMany: mocks.coursePayoutFindMany }, teamMembership: { findMany: mocks.teamMembershipFindMany } }),
 }));
 vi.mock("@/app/actions/course-payout-actions", () => ({
   recordCoursePayoutOutcomeAction: mocks.recordCoursePayoutOutcomeAction,
@@ -18,89 +23,83 @@ vi.mock("@/components/csrf-field", () => ({ CsrfField: () => null }));
 
 import AdminCoursePayoutsPage from "./page";
 
-const vendor = { id: "vendor-1", name: "課程商家" };
-const recipient = {
-  vendorMember: {
-    user: { id: "user-f", name: "F 收款人", email: "f@example.test" },
-  },
-};
-const payout = (id: string, status: string, overrides: Record<string, unknown> = {}) => ({
-  id,
-  monthKey: "2026-07",
-  createdAt: new Date("2026-08-01T00:00:00.000Z"),
-  vendor,
-  recipient,
-  status,
-  commissionAmountCents: 5000,
-  adjustmentAmountCents: 0,
-  finalAmountCents: 5000,
-  grossSalesAmountCents: 10000,
-  netReferenceAmountCents: 9700,
-  outcomeReference: null,
-  outcomeReason: null,
-  ...overrides,
+const person = (label: string) => ({
+  team: { name: "推廣團隊", vendor: { name: "課程商家" } }, vendorMember: { user: { name: `學生${label}`, email: `${label.toLowerCase()}@example.test` } },
 });
+const balance = (label: string, amounts: number[], state: string, openDeductionCents = 0) => ({
+  vendorId: "vendor-1", membershipId: `membership-${label}`, state, openDeductionCents,
+  unpaidCents: amounts.reduce((sum, amount) => sum + amount, 0),
+  payouts: amounts.map((finalAmountCents, index) => ({ id: `payout-${label}-${index}`, monthKey: `2026-0${index + 6}`, finalAmountCents })),
+});
+const recorded = (id: string, status: string, overrides: Record<string, unknown>) => ({
+  id, monthKey: "2026-05", status, finalAmountCents: 70_000, outcomeReference: null, outcomeReason: null, paidAt: null, vendor: { name: "課程商家" }, recipient: person("舊"), ...overrides,
+});
+
+const render = async (error?: string) => renderToStaticMarkup(await AdminCoursePayoutsPage({ searchParams: Promise.resolve(error ? { error } : {}) }));
+const cardOf = (html: string, label: string) => html.split('data-testid="course-promoter-balance"').find((part) => part.includes(`學生${label}`))!;
 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.requireFinanceAdmin.mockResolvedValue({ member: { id: "finance-admin" } });
+  mocks.readPromoterBalances.mockResolvedValue([
+    balance("A", [30_000, 40_000], "payable"),
+    balance("B", [20_000], "accumulating"),
+    balance("C", [90_000], "dispute_open", -10_000),
+    balance("D", [-5_000], "accumulating"),
+    balance("E", [5_000, -5_000], "accumulating"),
+  ]);
+  mocks.teamMembershipFindMany.mockResolvedValue(["A", "B", "C", "D"].map((label) => ({ id: `membership-${label}`, ...person(label) })));
   mocks.coursePayoutFindMany.mockResolvedValue([
-    payout("course-pending", "pending"),
-    payout("course-paid", "paid", { outcomeReference: "manual-ref-2026-07" }),
-    payout("course-void", "void", { outcomeReason: "recipient verification failed" }),
+    recorded("paid", "paid", { outcomeReference: "wire-2026-05" }),
+    recorded("void", "void", { outcomeReason: "帳號不符" }),
   ]);
 });
 
-describe("course payout page source attribution", () => {
-  it("renders payable totals, recipient identity, outcomes, and pending actions", async () => {
-    const html = renderToStaticMarkup(await AdminCoursePayoutsPage({
-      searchParams: Promise.resolve({}),
-    }));
-
+describe("platform course payout page (A22-06)", () => {
+  it("offers one transfer per student only when it can be paid, with every month it covers", async () => {
+    const html = await render();
     expect(mocks.requireFinanceAdmin).toHaveBeenCalledExactlyOnceWith();
-    expect(mocks.coursePayoutFindMany).toHaveBeenCalledWith({
-      orderBy: [{ monthKey: "desc" }, { createdAt: "desc" }],
-      include: {
-        vendor: true,
-        recipient: { include: { vendorMember: { include: { user: true } } } },
-      },
-    });
-    expect(html).toContain("課程分潤應付");
-    expect(html).toContain("待處理筆數");
-    expect(html).toContain("$50");
-    expect(html).toContain("$100");
-    expect(html).toContain("$97");
-    expect(html).toContain("分潤基礎金額");
-    expect(html).toContain("參考淨額");
-    expect(html).toContain("應付款");
-    expect(html).toContain("F 收款人");
-    expect(html).toContain("f@example.test");
-    expect(html).toContain("manual-ref-2026-07");
-    expect(html).toContain("recipient verification failed");
-    expect(html).toContain("記錄已付款");
-    expect(html).toContain("記錄作廢");
-    expect(html).toContain('name="status" value="paid"');
-    expect(html).toContain('name="status" value="void"');
-    expect(html.match(/aria-busy="false"/gu) ?? []).toHaveLength(2);
-    // Both outcomes are irreversible and ask first, so the server HTML keeps them
-    // disabled until the page can show the confirmation.
-    expect(html.match(/<button[^>]* disabled=""[^>]*>[^<]*/gu) ?? []).toEqual([
-      expect.stringMatching(/aria-disabled="true".*>記錄已付款$/u),
-      expect.stringMatching(/aria-disabled="true".*>記錄作廢$/u),
-    ]);
+    expect(html.match(/data-testid="course-promoter-balance"/gu)).toHaveLength(4);
+
+    const payable = cardOf(html, "A");
+    expect(payable).toContain("$700");
+    expect(payable).toContain("可匯款");
+    expect(payable).toContain("課程商家 · 推廣團隊");
+    // Both forms post the student and exactly the rows shown.
+    expect(payable.match(/name="membershipId" value="membership-A"/gu)).toHaveLength(2);
+    expect(payable.match(/name="payoutId" value="payout-A-[01]"/gu)).toHaveLength(4);
+    expect(payable).toContain("記錄已匯款");
+
+    expect(cardOf(html, "B")).toContain("累積中，未滿 NT$500");
+    expect(cardOf(html, "C")).toContain("拒付處理中");
+    expect(cardOf(html, "C")).toContain("之後要扣的退款 NT$100");
+    for (const label of ["B", "C", "D"]) expect(cardOf(html, label)).not.toContain("記錄已匯款");
+    expect(cardOf(html, "D").split("已處理")[0]).not.toContain("<form");
+    // Irreversible outcomes ask first, so the server HTML keeps them disabled until the page can ask.
+    expect(html.match(/<button[^>]* disabled=""/gu)).toHaveLength(html.match(/<button/gu)!.length);
   });
 
-  it("renders a safe error and explicit empty state without reflecting raw input", async () => {
-    mocks.coursePayoutFindMany.mockResolvedValue([]);
-
-    const html = renderToStaticMarkup(await AdminCoursePayoutsPage({
-      searchParams: Promise.resolve({ error: "raw-provider-error" }),
+  it("lists only what the platform recorded for students", async () => {
+    const html = await render();
+    expect(mocks.coursePayoutFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { recipientRole: "promoter", payer: "platform", status: { in: ["paid", "void"] } }, take: 100,
     }));
+    expect(html).toContain("wire-2026-05");
+    expect(html).toContain("帳號不符");
+  });
 
-    expect(html).toContain('role="alert"');
-    expect(html).toContain("課程出款操作未完成");
-    expect(html).not.toContain("raw-provider-error");
-    expect(html).toContain("尚無課程應付款");
-    expect(html).not.toContain("記錄已付款");
+  it("explains a refusal without reflecting raw input, and says when nothing is owed", async () => {
+    mocks.readPromoterBalances.mockResolvedValue([]);
+    mocks.coursePayoutFindMany.mockResolvedValue([]);
+    const unknown = await render("raw-provider-error");
+    expect(unknown).toContain('role="alert"');
+    expect(unknown).toContain("課程出款操作未完成");
+    expect(unknown).not.toContain("raw-provider-error");
+    expect(unknown).toContain("目前沒有要付給學生的分潤");
+    expect(unknown).not.toContain("<form");
+    await expect(render("below_minimum")).resolves.toContain("未滿 NT$500，沒有記錄付款");
+    await expect(render("dispute_open")).resolves.toContain("拒付還沒有結果");
+    await expect(render("conflict")).resolves.toContain("資料已經更新");
+    await expect(render("sole_share")).resolves.toContain("不能作廢");
   });
 });

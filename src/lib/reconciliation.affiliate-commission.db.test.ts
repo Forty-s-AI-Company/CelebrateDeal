@@ -25,13 +25,13 @@ async function tenant(commissionRateBps: number) {
 }
 type Tenant = Awaited<ReturnType<typeof tenant>>;
 
-/** `course`: rate frozen in the payment metadata. `legacy`: no snapshot, rate read at payment time. */
-function checkout(t: Tenant, kind: "course" | "legacy" | "goods") {
+/** `legacy`: no frozen terms, rate read at payment time. Course orders: route.affiliate-commission-rules.db.test.ts. */
+function checkout(t: Tenant, kind: "legacy" | "goods") {
   if (kind === "goods") return goodsCheckout(t);
   return db.paymentTransaction.create({
     data: {
       vendorId: t.vendor.id, purpose: "buyer_order", providerName: "demo", orderNumber: `A20R-${randomUUID()}`, currency: "TWD", status: "pending", grossAmountCents: PRICE, netAmountCents: PRICE,
-      metadata: { referralCode: t.affiliate.code, ...(kind === "course" ? { affiliateCommissionSnapshot: { affiliateId: t.affiliate.id, commissionRateBps: t.affiliate.commissionRateBps } } : {}) },
+      metadata: { referralCode: t.affiliate.code },
     },
   });
 }
@@ -74,7 +74,7 @@ async function check(payment: Payment, options: { process?: boolean } = {}) {
 }
 
 describe("affiliate commission reconciliation: only a missing commission that is owed fails (A20-04)", { timeout: 60_000 }, () => {
-  it.each(["course", "legacy", "goods"] as const)("passes a 0%% promoter’s %s order without a commission", async (kind) => {
+  it.each(["legacy", "goods"] as const)("passes a 0%% promoter’s %s order without a commission", async (kind) => {
     const t = await tenant(0);
     const payment = await checkout(t, kind);
     const { run, result } = await check(payment);
@@ -87,39 +87,38 @@ describe("affiliate commission reconciliation: only a missing commission that is
     await expect(run()).resolves.toMatchObject({ status: "pass" });
   });
 
-  it.each(["course", "legacy", "goods"] as const)("passes a booked %s commission and fails when it is missing", async (kind) => {
+  it.each(["legacy", "goods"] as const)("passes a booked %s commission and fails when it is missing", async (kind) => {
     const t = await tenant(1_000);
     await expect(check(await checkout(t, kind))).resolves.toMatchObject({ result: { status: "pass", expected: t.affiliate.code, actual: t.affiliate.code } });
     await expect(check(await checkout(t, kind), { process: false })).resolves.toMatchObject({ result: { status: "fail", expected: t.affiliate.code, actual: "missing" } });
   });
 
-  it.each(["course", "legacy"] as const)("passes a %s order of a promoter who was already deactivated when it was paid", async (kind) => {
+  it.each(["legacy", "goods"] as const)("passes a %s order of a promoter who was already deactivated when it was paid", async (kind) => {
     const t = await tenant(1_000);
     const payment = await checkout(t, kind);
     await db.affiliate.update({ where: { id: t.affiliate.id }, data: { isActive: false } });
     const { run, result } = await check(payment);
     expect(result).toMatchObject({ status: "pass", expected: "none" });
     expect(result?.detail).toContain("停用");
-    // Changed after the payment: what applied then can no longer be told, so it is neither a pass nor a failure.
+    // The payment stores what its first paid notice decided, so a later change does not blur it (A22-04).
     await db.affiliate.update({ where: { id: t.affiliate.id }, data: { isActive: true } });
-    await expect(run()).resolves.toMatchObject({ status: "warning", actual: "missing" });
+    await expect(run()).resolves.toMatchObject({ status: "pass", expected: "none" });
   });
 
-  it("still pays, and expects, a goods commission frozen before the promoter was deactivated", async () => {
+  it("still reports a goods order whose paid notice recorded neither a calculation nor a reason", async () => {
     const t = await tenant(1_000);
-    const [paid, missing] = [await checkout(t, "goods"), await checkout(t, "goods")];
+    const missing = await checkout(t, "goods");
     await db.affiliate.update({ where: { id: t.affiliate.id }, data: { isActive: false } });
-    await expect(check(paid)).resolves.toMatchObject({ result: { status: "pass", actual: t.affiliate.code } });
     await expect(check(missing, { process: false })).resolves.toMatchObject({ result: { status: "fail" } });
   });
 
   it("expects no commission for an oversold payment, or one already refunded when the paid event came", async () => {
     const t = await tenant(1_000);
-    const oversold = await checkout(t, "course");
+    const oversold = await checkout(t, "legacy");
     await db.paymentTransaction.update({ where: { id: oversold.id }, data: { status: "paid", metadata: { ...(oversold.metadata as object), [PAYMENT_OVERSOLD_METADATA_KEY]: { cause: "insufficient" } } } });
     await expect(check(oversold, { process: false })).resolves.toMatchObject({ result: { status: "pass", expected: "none" } });
 
-    const refunded = await checkout(t, "course");
+    const refunded = await checkout(t, "legacy");
     await db.paymentTransaction.update({ where: { id: refunded.id }, data: { status: "refunded", refundedAmountCents: PRICE } });
     // Clearly before the paid notice: created in the same millisecond, the order could not be told.
     await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: refunded.id, monthKey: "2099-07", refundAmountCents: PRICE, reason: "synthetic", createdAt: new Date(Date.now() - 1_000) } });
@@ -127,7 +126,7 @@ describe("affiliate commission reconciliation: only a missing commission that is
   });
 
   // A20-04 n-1: the check repeats the booking's conditions, so both are run on the same facts.
-  it.each(["course", "legacy", "goods"] as const)("excuses a missing %s commission exactly when the real booking makes none", async (kind) => {
+  it.each(["legacy", "goods"] as const)("excuses a missing %s commission exactly when the real booking makes none", async (kind) => {
     for (const rateBps of [0, 1, 1_000]) {
       for (const state of ["active", "deactivated", "already refunded"] as const) {
         const prepared = async () => {
@@ -154,7 +153,7 @@ describe("affiliate commission reconciliation: only a missing commission that is
 
   it("does not excuse a missing commission because of a refund that came after the payment", async () => {
     const t = await tenant(1_000);
-    const payment = await checkout(t, "course");
+    const payment = await checkout(t, "legacy");
     const { run } = await check(payment, { process: false });
     await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: payment.id, monthKey: "2099-07", refundAmountCents: 100, reason: "synthetic" } });
     await expect(run()).resolves.toMatchObject({ status: "fail" });
@@ -162,7 +161,7 @@ describe("affiliate commission reconciliation: only a missing commission that is
 
   it.each(["refund", "deactivation"] as const)("judges a later paid notice by the first processed one, so a %s in between excuses nothing (m-4)", async (change) => {
     const t = await tenant(1_000);
-    const payment = await checkout(t, "course");
+    const payment = await checkout(t, "legacy");
     const first = await check(payment, { process: false });
     expect(first.result).toMatchObject({ status: "fail" });
     if (change === "refund") await db.refundRecord.create({ data: { vendorId: t.vendor.id, paymentTransactionId: payment.id, monthKey: "2099-07", refundAmountCents: PRICE, reason: "synthetic" } });
@@ -174,7 +173,7 @@ describe("affiliate commission reconciliation: only a missing commission that is
 
   it("cannot tell, instead of passing or failing, while no paid notice was processed (m-4)", async () => {
     const t = await tenant(1_000);
-    const payment = await checkout(t, "course");
+    const payment = await checkout(t, "legacy");
     // Another merchant's and another provider's processed notices of the same order number prove nothing here.
     const other = await tenant(1_000);
     await check({ ...payment, vendorId: other.vendor.id }, { process: false });
@@ -183,12 +182,9 @@ describe("affiliate commission reconciliation: only a missing commission that is
     const failed = await db.webhookEvent.update({ where: { id: event.id }, data: { status: "failed", processedAt: null } });
     const [result] = (await reconcileWebhookEvent(failed)).filter((item) => item.key === "affiliate_commission");
     expect(result).toMatchObject({ status: "warning", actual: "missing" });
-    // Terms frozen at checkout need no time to judge.
-    const free = await tenant(0);
-    const freePayment = await checkout(free, "course");
-    const { event: freeEvent } = await check(freePayment, { process: false });
-    const freeFailed = await db.webhookEvent.update({ where: { id: freeEvent.id }, data: { status: "failed", processedAt: null } });
-    expect((await reconcileWebhookEvent(freeFailed)).find((item) => item.key === "affiliate_commission")).toMatchObject({ status: "pass" });
+    // A stored reason needs no time to judge.
+    await db.paymentTransaction.update({ where: { id: payment.id }, data: { metadata: { ...(payment.metadata as object), affiliateCommissionExclusion: "self_purchase" } } });
+    expect((await reconcileWebhookEvent(failed)).find((item) => item.key === "affiliate_commission")).toMatchObject({ status: "pass" });
   });
 
   it("never reads another merchant's promoter", async () => {
