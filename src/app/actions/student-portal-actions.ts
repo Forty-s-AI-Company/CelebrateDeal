@@ -10,9 +10,10 @@ import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getCanonicalAppUrl } from "@/lib/app-url";
-import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
-import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
+import { assertPreSessionFormSecurity, hasStaleFormToken } from "@/lib/pre-session-form-security";
+import { studentPortalLogoutConfirmPath } from "@/lib/logout-confirm";
+import { paymentReturnOutcome } from "@/lib/payment-return-outcome";
 import { protectEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { scheduleImmediateEmailDispatch } from "@/lib/email-delivery-immediate";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -123,15 +124,23 @@ export async function requestMagicLinkAction(
 }
 
 export async function logoutStudentPortalAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
   const vendorSlug = SlugInput.safeParse(value(formData, "vendorSlug"));
+  // A stale token never signs the learner out; the portal's confirmation page
+  // issues a fresh token and asks once more (follow-up review MINOR-1).
+  if (await hasStaleFormToken(formData, "/portal/[vendorSlug]/logout")) {
+    redirect(vendorSlug.success ? studentPortalLogoutConfirmPath(vendorSlug.data) : "/portal");
+  }
   await clearStudentPortalSessionCookie();
   redirect(vendorSlug.success ? `/portal/${encodeURIComponent(vendorSlug.data)}/login` : "/portal");
 }
 
 /** An order grant identifies this checkout, but never proves ownership of its email address. */
 export async function enterStudentPortalFromCheckoutAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
+  // A result page left open past its CSRF token goes back to itself with a
+  // plain notice. The order stays out of the URL: the page reads it from the
+  // buyer's grant cookie. Only the page's own whitelisted `payment` value is kept.
+  const payment = paymentReturnOutcome(value(formData, "payment"));
+  await assertPreSessionFormSecurity(formData, `/checkout/result?${payment === "unknown" ? "" : `payment=${payment}&`}error=form_expired`);
   const grantId = value(formData, "grantId");
   if (!grantId || grantId.length > 200) redirect("/checkout/result");
   const db = getDb();

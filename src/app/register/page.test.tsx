@@ -78,6 +78,14 @@ describe("/register in invite mode (default)", () => {
     expect(exists).toContain('name="invite"');
   });
 
+  it("explains an invitation that no longer works when a stale form comes back without it", async () => {
+    const html = await render({ error: "form_expired" });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(INVALID);
+    expect(html).toContain(INVITE_ONLY);
+    expect(html).not.toContain('name="password"');
+  });
+
   it("explains a form left open too long and keeps the invitation on the form", async () => {
     const { token } = createMerchantRegistrationInvite({ email: "owner@example.test" });
     const html = await render({ invite: token, error: "form_expired" });

@@ -63,7 +63,9 @@ export default async function RegisterPage({ searchParams }: { searchParams: Pro
   const revoked = verified ? await isMerchantRegistrationInviteRevoked(verified.jti) : false;
   const invite = verified && !revoked ? verified : null;
   if (inviteOnly && !invite) {
-    const problem = revoked || error === "invite_revoked" ? "revoked" : inviteParam !== undefined || error === "invite_required" ? "invalid" : null;
+    // A stale form comes back without its invitation only when the invitation
+    // itself no longer verifies (registrationStaleFormPath), so say so.
+    const problem = revoked || error === "invite_revoked" ? "revoked" : inviteParam !== undefined || error === "invite_required" || error === "form_expired" ? "invalid" : null;
     return <InviteOnlyNotice problem={problem} />;
   }
   // Only the token holder reaches this, so it reveals nothing new about the address.

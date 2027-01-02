@@ -5,7 +5,7 @@ vi.mock("@/lib/csrf", () => ({ assertServerActionSecurity: mocks.security }));
 vi.mock("next/navigation", () => ({ redirect: mocks.redirect }));
 
 import { InvalidCsrfTokenError, isInvalidCsrfTokenError } from "@/lib/csrf-error";
-import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
+import { assertPreSessionFormSecurity, hasStaleFormToken } from "@/lib/pre-session-form-security";
 
 let warn: ReturnType<typeof vi.spyOn>;
 
@@ -61,6 +61,30 @@ describe("assertPreSessionFormSecurity", () => {
 
     await expect(assertPreSessionFormSecurity(new FormData(), "/login?error=expired")).rejects.toBe(error);
     expect(mocks.redirect).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
+
+describe("hasStaleFormToken", () => {
+  it("reports a valid token as not stale, without logging or redirecting", async () => {
+    await expect(hasStaleFormToken(new FormData(), "/logout")).resolves.toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+    expect(mocks.redirect).not.toHaveBeenCalled();
+  });
+
+  it("reports only the token error as stale and logs the page label, leaving the redirect to the caller", async () => {
+    mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+    await expect(hasStaleFormToken(new FormData(), "/logout")).resolves.toBe(true);
+    expect(warn).toHaveBeenCalledWith("pre_session_form_token_rejected", { form: "/logout" });
+    expect(mocks.redirect).not.toHaveBeenCalled();
+  });
+
+  it("rethrows a cross-origin failure unchanged", async () => {
+    const error = new Error("Invalid request origin.");
+    mocks.security.mockRejectedValueOnce(error);
+
+    await expect(hasStaleFormToken(new FormData(), "/logout")).rejects.toBe(error);
     expect(warn).not.toHaveBeenCalled();
   });
 });

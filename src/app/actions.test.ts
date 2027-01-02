@@ -90,6 +90,7 @@ const mocks = vi.hoisted(() => ({
   emailSequenceStepFindFirst: vi.fn(),
   interactionScriptFindFirst: vi.fn(),
   markCurrentSessionMfaVerified: vi.fn(),
+  revokeCurrentSession: vi.fn(),
   paymentTransactionUpdate: vi.fn(),
   paymentMethodReferenceFindFirst: vi.fn(),
   paymentMethodReferenceFindMany: vi.fn(),
@@ -241,6 +242,7 @@ vi.mock("@/lib/auth", () => ({
   authenticateUser: mocks.authenticateUser,
   createUserSession: mocks.createUserSession,
   markCurrentSessionMfaVerified: mocks.markCurrentSessionMfaVerified,
+  revokeCurrentSession: mocks.revokeCurrentSession,
   requireAuth: mocks.requireAuth,
   requireFinanceAdmin: mocks.requireFinanceAdmin,
   requireVendor: mocks.requireVendor,
@@ -480,7 +482,7 @@ import { createVendorMemberAction, deactivateVendorMemberAction, resendVendorMem
 import { deleteInteractionRoleAction, deleteInteractionScriptAction, duplicateInteractionScriptAction, importSystemRolesAction, unbindInteractionScriptFromLiveAction, upsertBlacklistAction, upsertInteractionRoleAction, upsertInteractionRoleActionState, upsertInteractionScriptAction } from "@/app/actions/interaction-actions";
 import { loginSourceEmailRateLimitKey } from "@/lib/auth-rate-limits";
 import { InvalidCsrfTokenError } from "@/lib/csrf-error";
-import { loginAction, requestPasswordResetAction, confirmPasswordResetAction, regenerateRecoveryCodesAction, sendPasswordResetSmokeAction, updatePasswordAction, verifyMfaAction } from "@/app/actions/auth-security-actions";
+import { loginAction, logoutAction, requestPasswordResetAction, confirmPasswordResetAction, regenerateRecoveryCodesAction, sendPasswordResetSmokeAction, updatePasswordAction, verifyMfaAction } from "@/app/actions/auth-security-actions";
 import { upsertTemplateAction, upsertVideoAction } from "@/app/actions/webinar-resource-actions";
 import { savePartnerPageAction } from "./actions/team-funnel-partner-actions";
 import { RefundProviderError } from "@/lib/payment-providers/types";
@@ -8181,5 +8183,73 @@ describe("pre-session forms left open past the CSRF token lifetime", () => {
     await expect(verifyMfaAction(mfaVerifyFormData())).rejects.toThrow(/^Invalid request origin\.$/u);
     expect(mocks.requireAuth).not.toHaveBeenCalled();
     expect(mocks.markCurrentSessionMfaVerified).not.toHaveBeenCalled();
+  });
+
+  function stepUpFormData(code = "123456") {
+    const formData = mfaVerifyFormData(code, "/affiliates/commissions");
+    formData.set("reason", "step_up");
+    return formData;
+  }
+
+  it("keeps the step-up reason when a wrong code sends the visitor back", async () => {
+    mocks.verifyTotpCode.mockReturnValueOnce(false);
+
+    await expect(verifyMfaAction(stepUpFormData("000000"))).rejects.toThrow(
+      /^redirect:\/mfa\/verify\?reason=step_up&error=invalid&next=%2Faffiliates%2Fcommissions$/u,
+    );
+    expect(mocks.markCurrentSessionMfaVerified).not.toHaveBeenCalled();
+  });
+
+  it.each([[429, "rate_limited"], [503, "temporarily_unavailable"]])("keeps the step-up reason on the rate-limit status %s", async (status, code) => {
+    mocks.checkRateLimit.mockResolvedValueOnce(new Response(null, { status }));
+
+    await expect(verifyMfaAction(stepUpFormData())).rejects.toThrow(
+      new RegExp(`^redirect:/mfa/verify\\?reason=step_up&error=${code}&next=%2Faffiliates%2Fcommissions$`, "u"),
+    );
+    expect(mocks.verifyTotpCode).not.toHaveBeenCalled();
+  });
+
+  it("keeps the step-up reason while the account is locked", async () => {
+    mocks.accountLockRemainingSeconds.mockResolvedValueOnce(1800);
+
+    await expect(verifyMfaAction(stepUpFormData())).rejects.toThrow(
+      /^redirect:\/mfa\/verify\?reason=step_up&error=locked&next=%2Faffiliates%2Fcommissions$/u,
+    );
+    expect(mocks.verifyTotpCode).not.toHaveBeenCalled();
+  });
+
+  it("drops an unlisted reason from the wrong-code redirect too", async () => {
+    mocks.verifyTotpCode.mockReturnValueOnce(false);
+    const formData = mfaVerifyFormData("000000", "/orders");
+    formData.set("reason", "step_up&next=//evil.example");
+
+    await expect(verifyMfaAction(formData)).rejects.toThrow(/^redirect:\/mfa\/verify\?error=invalid&next=%2Forders$/u);
+  });
+
+  it("asks once more on a fresh page when the sign-out token is stale, without signing out", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+    const cookieStore = { delete: vi.fn(), set: vi.fn() };
+    mocks.cookies.mockResolvedValueOnce(cookieStore);
+
+    await expect(logoutAction(new FormData())).rejects.toThrow(/^redirect:\/logout$/u);
+    expect(mocks.revokeCurrentSession).not.toHaveBeenCalled();
+    expect(cookieStore.delete).not.toHaveBeenCalled();
+  });
+
+  it("still rejects a cross-origin sign-out without signing out", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+    await expect(logoutAction(new FormData())).rejects.toThrow(/^Invalid request origin\.$/u);
+    expect(mocks.redirect).not.toHaveBeenCalled();
+    expect(mocks.revokeCurrentSession).not.toHaveBeenCalled();
+  });
+
+  it("signs out as before with a valid token", async () => {
+    const cookieStore = { delete: vi.fn(), set: vi.fn() };
+    mocks.cookies.mockResolvedValueOnce(cookieStore);
+
+    await expect(logoutAction(new FormData())).rejects.toThrow(/^redirect:\/login$/u);
+    expect(mocks.revokeCurrentSession).toHaveBeenCalledOnce();
+    expect(cookieStore.delete).toHaveBeenCalled();
   });
 });

@@ -172,6 +172,13 @@ export const PORTAL_ENGLISH_COPY:Readonly<Record<string,string>>=Object.freeze({
   "申請次數較多，請稍後再試。": "Too many requests. Please try again later.",
   "如果這個 Email 有可存取的內容，我們已寄出 15 分鐘有效的安全連結。": "If this email has accessible content, we have sent a secure link valid for 15 minutes.",
   "登入連結無效或已過期，請重新申請。": "This sign-in link is invalid or expired. Request a new one.",
-  "頁面停留太久，為了安全已經失效。請重新輸入 Email 再送出一次。": "This page was open too long and has expired for your security. Enter your email and submit again."
+  "頁面停留太久，為了安全已經失效。請重新輸入 Email 再送出一次。": "This page was open too long and has expired for your security. Enter your email and submit again.",
+  "確認登出": "Confirm sign-out",
+  "頁面停留太久，為了安全，剛才的登出沒有完成，你目前仍是登入狀態。請按下方的「安全登出」再送出一次。": "This page was open too long, so for your security the sign-out did not finish and you are still signed in. Select “Sign out securely” below to try again.",
+  "登出中…": "Signing out…",
+  "正在登出，請勿重複送出。": "Signing out. Please do not submit again.",
+  "你已經登出了": "You are signed out",
+  "這個瀏覽器目前沒有登入中的學員帳號。": "This browser has no learner account signed in.",
+  "回到學員登入頁": "Back to learner sign-in"
 });
 export function portalText(locale:StudentPortalLocale,text:string):string{return locale==="en"&&Object.hasOwn(PORTAL_ENGLISH_COPY,text)?PORTAL_ENGLISH_COPY[text]??text:text;}

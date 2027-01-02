@@ -16,6 +16,8 @@ const GUARDED_FILES = [
   "src/app/welcome/page.tsx",
   "src/app/checkout/result/page.tsx",
   "src/app/portal/[vendorSlug]/page.tsx",
+  "src/app/logout/page.tsx",
+  "src/app/portal/[vendorSlug]/logout/page.tsx",
   "src/components/student-portal-language-switcher.tsx",
   "src/components/billing-plan-checkout-form.tsx",
 ];

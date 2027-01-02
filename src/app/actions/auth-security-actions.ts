@@ -28,7 +28,8 @@ import {
   verifyTotpCode,
 } from "@/lib/mfa";
 import { reencryptLegacyMfaSecret } from "@/lib/mfa-secret-rotation";
-import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
+import { assertPreSessionFormSecurity, hasStaleFormToken } from "@/lib/pre-session-form-security";
+import { LOGOUT_CONFIRM_PATH } from "@/lib/logout-confirm";
 import { captureOperationalError } from "@/lib/monitoring";
 import { hashPasswordAsync, verifyPasswordAsync } from "@/lib/password";
 import { passwordPolicyErrorCode, validateNewPassword } from "@/lib/password-policy";
@@ -197,7 +198,11 @@ function invitationReturnPath(value: FormDataEntryValue | null) {
 }
 
 export async function logoutAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
+  // The sign-out button lives in layouts that client-side navigation keeps, so
+  // its token can outlive 2 hours (follow-up review MINOR-1). A stale token
+  // never signs anyone out (that would make forced-logout CSRF trivial): the
+  // visitor confirms once more on a page that issues a fresh token.
+  if (await hasStaleFormToken(formData, LOGOUT_CONFIRM_PATH)) redirect(LOGOUT_CONFIRM_PATH);
   await revokeCurrentSession();
   const cookieStore = await cookies();
   clearSessionCookies(cookieStore);
@@ -343,7 +348,9 @@ export async function verifyMfaAction(formData: FormData) {
   const next = safeInternalPath(text(formData, "next", "/admin/billing/dashboard"));
   const reason = text(formData, "reason");
   const reasonQuery = MFA_VERIFY_REASONS.has(reason) ? `reason=${reason}&` : "";
-  await assertPreSessionFormSecurity(formData, `/mfa/verify?${reasonQuery}error=expired&next=${encodeURIComponent(next)}`);
+  // Every return to /mfa/verify keeps the step-up notice (review NIT-2).
+  const verifyPath = (error: string) => `/mfa/verify?${reasonQuery}error=${error}&next=${encodeURIComponent(next)}`;
+  await assertPreSessionFormSecurity(formData, verifyPath("expired"));
   const auth = await requireAuth({ allowUnverifiedMfa: true });
   const code = text(formData, "code");
   if (!auth.user.mfaFactor) redirect(withMfaReturnPath("/mfa/setup", next));
@@ -357,9 +364,9 @@ export async function verifyMfaAction(formData: FormData) {
   ) ?? await checkAccountRateLimit("mfa_verification", auth.user.id);
   // The first check is the IP layer (skipped under cloudflare_waf); the second
   // caps attempts per account in PostgreSQL regardless of provider (F-028).
-  if (rateLimited) redirect(`/mfa/verify?error=${rateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"}&next=${encodeURIComponent(next)}`);
+  if (rateLimited) redirect(verifyPath(rateLimited.status === 429 ? "rate_limited" : "temporarily_unavailable"));
   const lock = await mfaVerificationLockState(auth.user.id);
-  if (lock) redirect(`/mfa/verify?error=${lock}&next=${encodeURIComponent(next)}`);
+  if (lock) redirect(verifyPath(lock));
 
   const secret = decryptMfaSecret(auth.user.mfaFactor.secretEncrypted);
   const recoveryCodes = await getDb().userRecoveryCode.findMany({ where: { userId: auth.user.id, usedAt: null } });
@@ -367,13 +374,13 @@ export async function verifyMfaAction(formData: FormData) {
   const matchedRecoveryCode = recoveryCodes.find((_, index) => recoveryCodeMatches[index]);
   if (!verifyTotpCode(secret, code) && !matchedRecoveryCode) {
     await writeAuditLog({ vendorId: auth.vendor?.id ?? null, actorId: auth.user.id, actorLabel: auth.member?.role ?? auth.user.platformRole, action: "mfa_verify_failed", targetType: "UserMfaFactor", targetId: auth.user.id });
-    redirect(`/mfa/verify?error=${await recordMfaVerificationFailure(auth.user.id, auth.vendor?.id ?? null)}&next=${encodeURIComponent(next)}`);
+    redirect(verifyPath(await recordMfaVerificationFailure(auth.user.id, auth.vendor?.id ?? null)));
   }
   if (matchedRecoveryCode) {
     const claim = await getDb().userRecoveryCode.updateMany({ where: { id: matchedRecoveryCode.id, userId: auth.user.id, usedAt: null }, data: { usedAt: new Date() } });
     if (claim.count !== 1) {
       await writeAuditLog({ vendorId: auth.vendor?.id ?? null, actorId: auth.user.id, actorLabel: auth.member?.role ?? auth.user.platformRole, action: "mfa_verify_failed", targetType: "UserMfaFactor", targetId: auth.user.id });
-      redirect(`/mfa/verify?error=invalid&next=${encodeURIComponent(next)}`);
+      redirect(verifyPath("invalid"));
     }
   } else {
     await getDb().userMfaFactor.update({ where: { userId: auth.user.id }, data: { lastUsedAt: new Date() } });
