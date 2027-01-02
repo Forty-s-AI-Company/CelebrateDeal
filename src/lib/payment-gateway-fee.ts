@@ -19,11 +19,13 @@
  * unit and direction are all pending the accountant's confirmation (D-30);
  * change rate and tax through the environment, not code.
  *
- * Precedence (PR #455 review m-1): a fee the provider reports always wins.
- * The contract rate is written only by the first paid event that finds no
- * stored fee source; later paid events without fees (notify resend, admin
- * retry, a changed env rate) keep the stored fee and net amount. The stored
- * metadata records which source produced the numbers (`feeSource`).
+ * Precedence (PR #455 review m-1): amounts the provider reports always win;
+ * a reported fee without a net derives the net, and a reported net without a
+ * fee derives the fee (both from gross − fees, never below 0). The contract
+ * rate is written only by the first paid event that finds no stored fee
+ * source; later paid events without fees (notify resend, admin retry, a
+ * changed env rate) keep the stored fee and net amount. The stored metadata
+ * records which source produced the numbers (`feeSource`).
  */
 export const DEFAULT_PAYUNI_CREDIT_FEE_BPS = 280;
 export const DEFAULT_PAYUNI_FEE_TAX_BPS = 500;
@@ -73,17 +75,25 @@ type StoredAmounts = {
   metadata?: unknown;
 } | null | undefined;
 
-/**
- * Amounts written by a payment webhook. Non-paid events and non-PayUni
- * providers keep the previous behaviour exactly; a paid PayUni event without
- * provider-reported fees gets the contract-rate fee.
- */
+/** The source recorded on a transaction whose fee is already settled, if any. */
 export function storedFeeSource(metadata: unknown): GatewayFeeSource | null {
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
   const value = (metadata as Record<string, unknown>).feeSource;
   return value === "provider" || value === "contract_rate" ? value : null;
 }
 
+/**
+ * Gateway fee, platform fee and net written by a payment webhook.
+ *
+ * - Non-paid events keep the stored amounts.
+ * - A paid event that reports neither fee nor net keeps a fee already on
+ *   record (`feeSource`); otherwise PayUni gets the contract-rate fee and
+ *   other providers keep the stored amounts.
+ * - A paid event that reports a net uses it; without a reported fee the fee
+ *   is gross − net − platform fee (never below 0).
+ * - A paid event that reports only a fee gets net = gross − gateway fee −
+ *   platform fee (never below 0), never the checkout-time net (= gross).
+ */
 export function resolveWebhookPaymentAmounts(input: {
   provider: string;
   eventType: string;
@@ -131,11 +141,35 @@ export function resolveWebhookPaymentAmounts(input: {
     };
   }
 
-  const gatewayFeeCents = reported.gatewayFeeCents || stored?.gatewayFeeCents || 0;
+  const providerSource = { feeSource: "provider" as GatewayFeeSource };
+  const reportedGatewayFeeCents = reported.gatewayFeeCents && reported.gatewayFeeCents > 0 ? reported.gatewayFeeCents : undefined;
+  if (reported.netAmountCents !== undefined) {
+    // A23 MINOR-2: a reported net without a reported fee derives the fee, so
+    // settlement (which deducts gatewayFeeCents) never silently drops it.
+    return {
+      gatewayFeeCents: reportedGatewayFeeCents ?? Math.max(0, grossAmountCents - reported.netAmountCents - platformFeeCents),
+      platformFeeCents,
+      netAmountCents: reported.netAmountCents,
+      feeMetadata: providerSource,
+    };
+  }
+  if (reportedGatewayFeeCents !== undefined) {
+    // NIT-4: a reported fee without a reported net never keeps the stored net,
+    // which checkout set to the gross amount.
+    return {
+      gatewayFeeCents: reportedGatewayFeeCents,
+      platformFeeCents,
+      netAmountCents: derivedNet(reportedGatewayFeeCents, platformFeeCents),
+      feeMetadata: providerSource,
+    };
+  }
+
+  // Nothing reported by a non-PayUni provider and no fee on record yet.
+  const gatewayFeeCents = stored?.gatewayFeeCents || 0;
   return {
     gatewayFeeCents,
     platformFeeCents,
-    netAmountCents: reported.netAmountCents ?? stored?.netAmountCents ?? derivedNet(gatewayFeeCents, platformFeeCents),
-    feeMetadata: providerReported ? { feeSource: "provider" as GatewayFeeSource } : null,
+    netAmountCents: stored?.netAmountCents ?? derivedNet(gatewayFeeCents, platformFeeCents),
+    feeMetadata: null,
   };
 }

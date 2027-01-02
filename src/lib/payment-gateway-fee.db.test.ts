@@ -13,13 +13,13 @@ afterEach(async () => {
   await db.vendor.deleteMany({ where: { id: { in: vendorIds.splice(0) } } });
 });
 
-async function pendingPayUniCheckout(grossAmountCents: number) {
+async function pendingCheckout(grossAmountCents: number, providerName = "payuni") {
   const suffix = randomUUID();
   const vendor = await db.vendor.create({ data: { name: "Fee", slug: `fee-${suffix}`, email: `${suffix}@example.test` } });
   vendorIds.push(vendor.id);
   const transaction = await db.paymentTransaction.create({
     data: {
-      vendorId: vendor.id, providerName: "payuni", orderNumber: generatePaymentOrderNumber(), providerTradeNo: `trade-${suffix}`,
+      vendorId: vendor.id, providerName, ...(providerName === "demo" ? { purpose: "demo" as const } : {}), orderNumber: generatePaymentOrderNumber(), providerTradeNo: `trade-${suffix}`,
       grossAmountCents, netAmountCents: grossAmountCents, currency: "TWD", status: "pending", metadata: {},
     },
   });
@@ -35,7 +35,7 @@ function paid(vendorId: string, orderNumber: string, grossAmountCents: number, e
 
 describe("PayUni gateway fee through the webhook pipeline (F-040)", () => {
   it("writes the contract-rate fee once in whole NT$ and keeps it on later fee-less paid events", async () => {
-    const { vendor, transaction } = await pendingPayUniCheckout(120_000);
+    const { vendor, transaction } = await pendingCheckout(120_000);
     await processPaymentWebhook(paid(vendor.id, transaction.orderNumber!, 120_000));
     const first = await db.paymentTransaction.findUniqueOrThrow({ where: { id: transaction.id } });
     expect(first).toMatchObject({ status: "paid", gatewayFeeCents: 3_500, netAmountCents: 116_500, metadata: { feeSource: "contract_rate" } });
@@ -51,6 +51,20 @@ describe("PayUni gateway fee through the webhook pipeline (F-040)", () => {
     await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: transaction.id } }))
       .resolves.toMatchObject({ gatewayFeeCents: 3_000, netAmountCents: 117_000, metadata: { feeSource: "provider" } });
     await processPaymentWebhook(paid(vendor.id, transaction.orderNumber!, 120_000));
+    await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: transaction.id } }))
+      .resolves.toMatchObject({ gatewayFeeCents: 3_000, netAmountCents: 117_000, metadata: { feeSource: "provider" } });
+  });
+
+  // NIT-4: a reported fee without a reported net never keeps the checkout net (= gross).
+  it.each(["payuni", "demo"])("derives the net from a %s fee reported without a net amount", async (provider) => {
+    const { vendor, transaction } = await pendingCheckout(120_000, provider);
+    expect(transaction.netAmountCents).toBe(120_000);
+    await processPaymentWebhook(paid(vendor.id, transaction.orderNumber!, 120_000, { provider, gatewayFeeCents: 3_000 }));
+    await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: transaction.id } }))
+      .resolves.toMatchObject({ status: "paid", gatewayFeeCents: 3_000, platformFeeCents: 0, netAmountCents: 117_000, metadata: { feeSource: "provider" } });
+
+    // A later fee-less paid event keeps the derived net.
+    await processPaymentWebhook(paid(vendor.id, transaction.orderNumber!, 120_000, { provider }));
     await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: transaction.id } }))
       .resolves.toMatchObject({ gatewayFeeCents: 3_000, netAmountCents: 117_000, metadata: { feeSource: "provider" } });
   });

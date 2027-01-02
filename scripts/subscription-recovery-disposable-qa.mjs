@@ -81,8 +81,9 @@ const migration = await migrate({ afterMigrate: async ({ databaseUrl, environmen
    // and the PR #458 F-003 production provider case in payment-webhooks.test.ts (+1),
    // and the PR #504 immediate receipt dispatch case in wp4-buyer-ops.db.test.ts (+1),
    // and the three TradeStatus 9/4 semantics cases in wp4-buyer-ops.db.test.ts (+3),
-   // and the two A19-05 refused-result audit cases in wp4-buyer-ops.db.test.ts (+2).
-   if (child.status !== 0 || !result.success || tests.total !== 95 || tests.passed !== 95 || tests.skipped !== 0
+   // and the two A19-05 refused-result audit cases in wp4-buyer-ops.db.test.ts (+2),
+   // and the A23 commission net-snapshot case in payment-webhooks.test.ts (+1).
+   if (child.status !== 0 || !result.success || tests.total !== 96 || tests.passed !== 96 || tests.skipped !== 0
     || refusedAuditCases.length !== refusedAuditTitles.length || new Set(refusedAuditCases.map(test => test.title)).size !== refusedAuditTitles.length
     || refusedAuditCases.some(test => test.status !== "passed")
     || productionProviderCase.length !== 1 || productionProviderCase[0].status !== "passed"

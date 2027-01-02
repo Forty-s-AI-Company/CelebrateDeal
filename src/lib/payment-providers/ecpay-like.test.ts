@@ -107,4 +107,33 @@ describe("ECPay-like payment provider", () => {
     expect(result.payload.vendorSlug).toBeUndefined();
     expect(result.payload.providerTradeNo).toBeUndefined();
   });
+
+  it("reads missing fee, net and refund fields as not reported, never as a reported 0 (A23 MINOR-3)", async () => {
+    for (const missing of [{}, { GatewayFee: null, PlatformFee: null, NetAmount: null }, { GatewayFee: "", PlatformFee: " ", NetAmount: "" }]) {
+      const { payload } = await ecpayLikePaymentProvider.normalizePayload(JSON.stringify({
+        EventId: "evt-no-fees", MerchantTradeNo: "ORDER-NO-FEES", EventType: "paid", TradeAmt: "1200", ...missing,
+      }));
+      expect(payload.netAmountCents).toBeUndefined();
+      // The contract defaults absent fee and refund fields to 0, which the fee resolver reads as "not reported".
+      expect(payload).toMatchObject({
+        grossAmountCents: 120000, gatewayFeeCents: 0, platformFeeCents: 0,
+        refundAmountCents: 0, gatewayFeeRefundCents: 0, platformFeeRefundCents: 0,
+      });
+    }
+
+    // A reported 0 net is still a reported value.
+    const zeroNet = await ecpayLikePaymentProvider.normalizePayload(JSON.stringify({
+      EventId: "evt-zero-net", MerchantTradeNo: "ORDER-ZERO-NET", TradeAmt: 10, NetAmount: 0,
+    }));
+    expect(zeroNet.payload.netAmountCents).toBe(0);
+  });
+
+  it.each([
+    ["NetAmount", "12abc"], ["NetAmount", "1e3"], ["GatewayFee", "-1"], ["PlatformFee", true],
+    ["RefundAmount", "abc"], ["GatewayFeeRefund", {}], ["PlatformFeeRefund", "0x10"],
+  ])("refuses a present but unreadable %s (%j) instead of reading it as 0", async (field, value) => {
+    await expect(ecpayLikePaymentProvider.normalizePayload(JSON.stringify({
+      EventId: "evt-bad", MerchantTradeNo: "ORDER-BAD", TradeAmt: 10, [field]: value,
+    }))).rejects.toThrow();
+  });
 });

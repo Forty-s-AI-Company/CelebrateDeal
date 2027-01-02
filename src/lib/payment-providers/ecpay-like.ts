@@ -7,6 +7,20 @@ function cents(value: unknown) {
   return Number.isFinite(amount) ? Math.round(amount * 100) : 0;
 }
 
+/**
+ * Fee, net and refund fields: a missing field is "not reported" (undefined),
+ * never a reported 0 (A23 MINOR-3, like PayUni's `optionalCents`). A value
+ * that is present but not a finite amount is refused instead of read as 0.
+ */
+function optionalCents(value: unknown) {
+  if (value === undefined || value === null) return undefined;
+  const text = typeof value === "string" ? value.trim() : undefined;
+  if (text === "") return undefined;
+  const amount = typeof value === "number" ? value : text !== undefined && /^\d+(\.\d+)?$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isFinite(amount)) throw new Error("Invalid ECPay-like amount field.");
+  return Math.round(amount * 100);
+}
+
 function eventType(value: unknown) {
   const raw = String(value ?? "").toLowerCase();
   if (raw.includes("partial")) return "partially_refunded";
@@ -54,12 +68,12 @@ export const ecpayLikePaymentProvider: PaymentProviderAdapter = {
       providerTradeNo: rawPayload.TradeNo ? String(rawPayload.TradeNo) : undefined,
       paymentMode: "platform",
       grossAmountCents: cents(rawPayload.TradeAmt),
-      gatewayFeeCents: cents(rawPayload.GatewayFee),
-      platformFeeCents: cents(rawPayload.PlatformFee),
-      netAmountCents: cents(rawPayload.NetAmount),
-      refundAmountCents: cents(rawPayload.RefundAmount),
-      gatewayFeeRefundCents: cents(rawPayload.GatewayFeeRefund),
-      platformFeeRefundCents: cents(rawPayload.PlatformFeeRefund),
+      gatewayFeeCents: optionalCents(rawPayload.GatewayFee),
+      platformFeeCents: optionalCents(rawPayload.PlatformFee),
+      netAmountCents: optionalCents(rawPayload.NetAmount),
+      refundAmountCents: optionalCents(rawPayload.RefundAmount),
+      gatewayFeeRefundCents: optionalCents(rawPayload.GatewayFeeRefund),
+      platformFeeRefundCents: optionalCents(rawPayload.PlatformFeeRefund),
       refundReason: rawPayload.RefundReason ? String(rawPayload.RefundReason) : undefined,
       occurredAt: rawPayload.OccurredAt ? new Date(String(rawPayload.OccurredAt)).toISOString() : undefined,
       metadata: rawPayload,
