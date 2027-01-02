@@ -31,6 +31,8 @@ export type CourseEarningItem = {
   allocationId: string;
   occurredAt: Date;
   courseName: string;
+  /** The team the share was earned in: one of the member's own memberships. */
+  teamName: string;
   /** What the buyer paid for the course. */
   priceCents: number;
   shareBps: number;
@@ -103,7 +105,8 @@ export async function readCourseEarnings(
 ): Promise<CourseEarnings> {
   const { vendorId, vendorMemberId } = input;
   const pageSize = Math.min(MAX_PAGE_SIZE, positiveInteger(input.pageSize, DEFAULT_PAGE_SIZE));
-  const memberships = await db.teamMembership.findMany({ where: { vendorId, vendorMemberId }, select: { id: true } });
+  const memberships = await db.teamMembership.findMany({ where: { vendorId, vendorMemberId }, select: { id: true, team: { select: { name: true } } } });
+  const teamNameOf = new Map(memberships.map((membership) => [membership.id, membership.team.name]));
   const membershipIds = memberships.map((membership) => membership.id);
   const scope = { vendorId, recipientMembershipId: { in: membershipIds }, recipientRole: "promoter" };
   const [open, credits, balances, payouts, itemCount] = await Promise.all([
@@ -167,6 +170,7 @@ export async function readCourseEarnings(
         allocationId: allocation.id,
         occurredAt: allocation.paymentTransaction.occurredAt,
         courseName: allocation.product.name,
+        teamName: teamNameOf.get(allocation.recipientMembershipId)!,
         priceCents: allocation.grossAmountCents,
         shareBps: allocation.shareBps,
         amountCents: allocation.amountCents,

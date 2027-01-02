@@ -89,7 +89,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     expect(result.totals.lifetimeCents).toBe(await ledgerTotal(t));
     expect(statuses(result)).toEqual(["pending_confirmation", "pending_confirmation", "payable", "paid"]);
     expect(result.items[3]).toEqual({
-      allocationId: expect.any(String), occurredAt: new Date("2026-06-10T04:00:00.000Z"), courseName: "合成課程", priceCents: 1_000_000, shareBps: 700,
+      allocationId: expect.any(String), occurredAt: new Date("2026-06-10T04:00:00.000Z"), courseName: "合成課程", teamName: "合成團隊", priceCents: 1_000_000, shareBps: 700,
       amountCents: 70_000, refundedCents: 7_000, currency: "TWD", status: "paid",
     });
     expect(JSON.stringify(result)).not.toMatch(/buyer|example\.test|A2206-/u);
@@ -223,6 +223,8 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     const last = await earnings(t, { page: 99, pageSize: 2 });
     expect(last).toMatchObject({ page: 2, totals: { pendingConfirmationCents: 30_000 } });
     expect([...first.items, ...last.items].map((item) => item.occurredAt.toISOString().slice(0, 10))).toEqual(["2026-07-03", "2026-07-02", "2026-07-01"]);
+    // Each sale names the member's own team, also one they have left.
+    expect([...first.items, ...last.items].map((item) => item.teamName)).toEqual(["合成團隊", "合成第二團隊", "合成團隊"]);
     // A member id of another merchant finds nothing under this merchant.
     await expect(readCourseEarnings(db, { vendorId: other.vendor.id, vendorMemberId: t.student.vendorMemberId })).resolves.toMatchObject({ itemCount: 0, totals: { lifetimeCents: 0 } });
     await expect(earnings(t, { page: Number.NaN, pageSize: -1 })).resolves.toMatchObject({ page: 1, pageSize: 20 });

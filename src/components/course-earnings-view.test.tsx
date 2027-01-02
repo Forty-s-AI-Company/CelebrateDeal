@@ -14,7 +14,7 @@ import CourseEarningsPage from "@/app/(app)/course-earnings/page";
 const totals = { pendingConfirmationCents: 40_000, payableCents: 80_000, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 0, paidCents: 0, lifetimeCents: 120_000 };
 const NOTHING_ACCUMULATING: CourseEarnings["accumulation"] = { unpaidTeamCount: 1, waitingTeamCount: 0, waitingCents: 0, owedBackCents: 0, heldByRefund: false };
 const item: CourseEarningItem = {
-  allocationId: "allocation-1", occurredAt: new Date("2026-07-10T04:00:00.000Z"), courseName: "合成課程", priceCents: 1_000_000,
+  allocationId: "allocation-1", occurredAt: new Date("2026-07-10T04:00:00.000Z"), courseName: "合成課程", teamName: "北區團隊", priceCents: 1_000_000,
   shareBps: 1_250, amountCents: 125_000, refundedCents: 0, currency: "TWD", status: "payable",
 };
 const earnings = (override: Partial<CourseEarnings> = {}): CourseEarnings => ({
@@ -40,6 +40,12 @@ describe("course earnings card and detail (A22-07)", () => {
     expect(html).not.toContain("由商家付款");
     expect(html).not.toContain("退款扣回");
     expect(html).not.toContain("下一頁");
+  });
+
+  it("names the team of every sale, so a member of two teams can tell them apart (A23)", () => {
+    const html = render(earnings({ items: [item, { ...item, allocationId: "allocation-2", teamName: "南區團隊" }] }));
+    expect(html).toContain("團隊：北區團隊");
+    expect(html).toContain("團隊：南區團隊");
   });
 
   it("shows what a refund took back as a negative amount and each status in Chinese", () => {

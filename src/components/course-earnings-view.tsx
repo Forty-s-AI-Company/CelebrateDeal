@@ -82,7 +82,10 @@ export function CourseEarningsView({ earnings, basePath }: { earnings: CourseEar
               <li key={item.allocationId}>
                 <Card className="min-w-0">
                   <div className="flex items-start justify-between gap-3">
-                    <p className="min-w-0 font-semibold text-slate-950 [overflow-wrap:anywhere]">{item.courseName}</p>
+                    <div className="min-w-0 [overflow-wrap:anywhere]">
+                      <p className="font-semibold text-slate-950">{item.courseName}</p>
+                      <p className="mt-0.5 text-sm text-slate-600">團隊：{item.teamName}</p>
+                    </div>
                     <Badge tone={STATUS[item.status].tone}>{STATUS[item.status].label}</Badge>
                   </div>
                   <dl className="mt-3 grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
