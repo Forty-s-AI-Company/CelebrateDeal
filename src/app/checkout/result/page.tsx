@@ -69,6 +69,8 @@ const outcomePresentation: Record<PaymentReturnOutcome, { title: string; message
   },
 };
 
+const FORM_EXPIRED_MESSAGE = "頁面停留太久，為了安全已經失效。請再按一次下方的「前往學員中心，驗證 Email」。";
+
 function formatAmount(amountCents: number, currency: string) {
   return formatCurrency(amountCents, currency);
 }
@@ -99,9 +101,11 @@ function retryCheckoutHref(grantId: string, order: { vendorId: string; items: Ar
 }
 
 export default async function PaymentResultPage({ searchParams }: {
-  searchParams?: Promise<{ payment?: string | string[] }>;
+  searchParams?: Promise<{ payment?: string | string[]; error?: string | string[] }>;
 }) {
-  const outcome = paymentReturnOutcome((await searchParams)?.payment);
+  const query = await searchParams;
+  const outcome = paymentReturnOutcome(query?.payment);
+  const formExpired = query?.error === "form_expired";
   const presentation = outcomePresentation[outcome];
   const grants = await resolveBuyerSupportGrants(getDb(), await cookies());
   const sortedGrants = [...grants].sort((left, right) => right.order.createdAt.getTime() - left.order.createdAt.getTime());
@@ -125,6 +129,7 @@ export default async function PaymentResultPage({ searchParams }: {
         <div role={presentation.role} aria-live={presentation.role === "alert" ? "assertive" : "polite"} className={`mt-5 rounded-xl border p-4 text-sm leading-6 ${presentation.tone}`}>
           {presentation.message}
         </div>
+        {formExpired ? <p role="alert" className="mt-4 rounded-xl border border-orange-200 bg-orange-50 p-4 text-sm leading-6 text-orange-900">{FORM_EXPIRED_MESSAGE}</p> : null}
 
         {sortedGrants.length === 0 ? (
           <Card className="mt-6">
@@ -186,7 +191,7 @@ export default async function PaymentResultPage({ searchParams }: {
                   </Link> : null}
                   {!oversold && ["paid", "partially_refunded", "refunded"].includes(grant.order.status) ? (
                     <form action={enterStudentPortalFromCheckoutAction}>
-                      <CsrfField /><input type="hidden" name="grantId" value={grant.id} />
+                      <CsrfField /><input type="hidden" name="grantId" value={grant.id} />{outcome === "unknown" ? null : <input type="hidden" name="payment" value={outcome} />}
                       <FormSubmitButton pendingChildren="前往中…" pendingMessage="正在前往學員中心，請稍候。" className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline underline-offset-2">前往學員中心，驗證 Email →</FormSubmitButton>
                     </form>
                   ) : null}

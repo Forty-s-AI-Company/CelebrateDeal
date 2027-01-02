@@ -34,6 +34,18 @@ describe("/mfa/verify return path", () => {
     expect(html).toContain("回到剛才的頁面，請再按一次送出");
   });
 
+  it("carries a step-up reason in the form so a stale submission keeps the notice", async () => {
+    const html = renderToStaticMarkup(await MfaVerifyPage({ searchParams: Promise.resolve({ reason: "step_up", error: "expired" }) }));
+    expect(html).toContain('<input type="hidden" name="reason" value="step_up"/>');
+    expect(html).toContain("回到剛才的頁面，請再按一次送出");
+    expect(html).toContain("頁面停留太久");
+  });
+
+  it.each([undefined, "other", "<script>"])("adds no reason field for the reason %j", async (reason) => {
+    const html = renderToStaticMarkup(await MfaVerifyPage({ searchParams: Promise.resolve({ reason }) }));
+    expect(html).not.toContain('name="reason"');
+  });
+
   it("用白話說明標題、輸入來源與備用救援碼格式", async () => {
     const html = renderToStaticMarkup(await MfaVerifyPage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain("輸入驗證碼");
@@ -47,6 +59,7 @@ describe("/mfa/verify return path", () => {
     ["rate_limited", "請稍後再試"],
     ["locked", "已暫停 1 小時"],
     ["temporarily_unavailable", "聯絡平台客服"],
+    ["expired", "頁面停留太久"],
   ])("錯誤碼 %s 對應白話文案", async (error, text) => {
     const html = renderToStaticMarkup(await MfaVerifyPage({ searchParams: Promise.resolve({ error }) }));
     expect(html).toContain('role="alert"');

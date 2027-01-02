@@ -2,10 +2,11 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { readSessionCookieToken } from "@/lib/session-cookie";
 import { CSRF_FIELD_NAME } from "@/lib/csrf-constants";
+import { InvalidCsrfTokenError } from "@/lib/csrf-error";
 import { deriveCsrfMacKey } from "@/lib/sensitive-data";
 import { SERVER_CLOCK_SKEW_MS } from "@/lib/server-clock-skew";
 
-export { CSRF_FIELD_NAME };
+export { CSRF_FIELD_NAME, InvalidCsrfTokenError };
 
 const TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
 
@@ -120,6 +121,6 @@ export async function assertServerActionSecurity(formData: FormData) {
   await assertServerActionOrigin();
   const token = formData.get(CSRF_FIELD_NAME);
   if (typeof token !== "string" || !await verifyCsrfToken(token)) {
-    throw new Error("Invalid CSRF token.");
+    throw new InvalidCsrfTokenError();
   }
 }

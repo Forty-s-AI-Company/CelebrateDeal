@@ -15,7 +15,7 @@ import { TURNSTILE_ACTIONS, TURNSTILE_ERROR_MESSAGES, turnstileSiteKey } from "@
 // `after()` inside this limit (see IMMEDIATE_EMAIL_DISPATCH_MAX_DURATION_SECONDS).
 export const maxDuration = 60;
 
-const errors: Record<string, string> = { invalid: "請確認資料完整，密碼至少 8 個字元。", common: PASSWORD_POLICY_MESSAGES.common, personal: PASSWORD_POLICY_MESSAGES.personal, exists: "這個 Email 已註冊，請直接登入。", rate_limited: "註冊嘗試過多，請稍後再試。", temporarily_unavailable: "註冊保護服務暫時無法使用。", consent_required: "請先閱讀並勾選同意使用條款與隱私通知。", policy_updated: "使用條款或隱私通知已更新，請重新閱讀後再勾選同意。", invite_mismatch: "Email 必須和邀請連結上的 Email 相同。", ...TURNSTILE_ERROR_MESSAGES };
+const errors: Record<string, string> = { invalid: "請確認資料完整，密碼至少 8 個字元。", common: PASSWORD_POLICY_MESSAGES.common, personal: PASSWORD_POLICY_MESSAGES.personal, exists: "這個 Email 已註冊，請直接登入。", rate_limited: "註冊嘗試過多，請稍後再試。", temporarily_unavailable: "註冊保護服務暫時無法使用。", consent_required: "請先閱讀並勾選同意使用條款與隱私通知。", policy_updated: "使用條款或隱私通知已更新，請重新閱讀後再勾選同意。", invite_mismatch: "Email 必須和邀請連結上的 Email 相同。", form_expired: "頁面停留太久，為了安全已經失效。請重新填寫資料再送出一次。", ...TURNSTILE_ERROR_MESSAGES };
 
 const INVITE_PROBLEMS = {
   invalid: "這個邀請連結無效或已過期，請聯絡平台重新取得。",
@@ -63,7 +63,9 @@ export default async function RegisterPage({ searchParams }: { searchParams: Pro
   const revoked = verified ? await isMerchantRegistrationInviteRevoked(verified.jti) : false;
   const invite = verified && !revoked ? verified : null;
   if (inviteOnly && !invite) {
-    const problem = revoked || error === "invite_revoked" ? "revoked" : inviteParam !== undefined || error === "invite_required" ? "invalid" : null;
+    // A stale form comes back without its invitation only when the invitation
+    // itself no longer verifies (registrationStaleFormPath), so say so.
+    const problem = revoked || error === "invite_revoked" ? "revoked" : inviteParam !== undefined || error === "invite_required" || error === "form_expired" ? "invalid" : null;
     return <InviteOnlyNotice problem={problem} />;
   }
   // Only the token holder reaches this, so it reveals nothing new about the address.

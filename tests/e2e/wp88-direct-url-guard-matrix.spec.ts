@@ -149,6 +149,18 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
   expect(sourceFiles).toContain(refundSearchPage);
   expect(guardFor(readFileSync(refundSearchPage, "utf8"))).toBe("platformFinance");
 
+  // Follow-up review MINOR-1: the sign-out confirmation pages stay outside the
+  // protected roots on purpose. Everyone who can still sign out (unverified MFA,
+  // enrolment, beta agreement, suspended vendor, learners) must reach them, so
+  // they use no guard and read no account or tenant data, only whether this
+  // browser still holds a session cookie.
+  for (const confirmPage of [
+    path.join(workspaceRoot, "src", "app", "logout", "page.tsx"),
+    path.join(workspaceRoot, "src", "app", "portal", "[vendorSlug]", "logout", "page.tsx"),
+  ]) {
+    expect(readFileSync(confirmPage, "utf8")).not.toMatch(/getDb\(|getCurrentAuth\(|requireStudentPortalSession\(|getCurrentStudentPortalSession\(/u);
+  }
+
   const suffix = randomUUID().replace(/-/g, "");
   const vendor = await db.vendor.create({
     data: {
@@ -187,6 +199,12 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
       await expect(anonymousPage.getByRole("button", { name: "登入" })).toBeVisible();
     }
 
+    // Without a session the sign-out confirmation offers no sign-out, only the way back in.
+    const logoutConfirmResponse = await anonymousPage.goto("/logout");
+    expect(logoutConfirmResponse?.status()).toBe(200);
+    await expect(anonymousPage.getByRole("heading", { name: "你已經登出了" })).toBeVisible();
+    await expect(anonymousPage.getByRole("button", { name: "登出", exact: true })).toHaveCount(0);
+
     const publicResponse = await anonymousPage.goto("/login");
     expect(publicResponse?.status()).toBe(200);
     await expect(anonymousPage.getByRole("button", { name: "登入" })).toBeVisible();
@@ -196,6 +214,10 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     await enableSyntheticMfa(owner.id);
     await ownerSession.page.goto("/dashboard");
     await expect(ownerSession.page.getByRole("heading", { name: "營運總覽" })).toBeVisible();
+    // A signed-in member reaching the confirmation (a stale sign-out) gets one fresh sign-out button.
+    await ownerSession.page.goto("/logout");
+    await expect(ownerSession.page.getByRole("heading", { name: "確認登出" })).toBeVisible();
+    await expect(ownerSession.page.getByRole("button", { name: "登出", exact: true })).toHaveCount(1);
     await ownerSession.page.goto("/team-templates");
     await expect(ownerSession.page.getByRole("heading", { name: "團隊模板", exact: true })).toBeVisible();
     await ownerSession.page.goto("/billing/usage");

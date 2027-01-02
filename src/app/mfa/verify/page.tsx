@@ -9,6 +9,7 @@ const errorMessages: Record<string, string> = {
   rate_limited: "輸入錯誤的次數太多了，請稍後再試。",
   locked: "輸入錯誤的次數太多，已暫停 1 小時。如果不是你本人操作，請盡快變更密碼。請稍後再試，或聯絡平台客服。",
   temporarily_unavailable: "驗證功能暫時無法使用，請稍後再試，或聯絡平台客服。",
+  expired: "頁面停留太久，為了安全已經失效。請輸入手機 App 上目前的驗證碼再試一次。",
 };
 
 function safeNextPath(value: string | undefined) {
@@ -36,6 +37,7 @@ export default async function MfaVerifyPage({
         <form action={verifyMfaAction} className="grid gap-4">
           <CsrfField />
           <input type="hidden" name="next" value={safeNextPath(params.next)} />
+          {params.reason === "step_up" ? <input type="hidden" name="reason" value="step_up" /> : null}
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
             驗證碼
             <input name="code" autoComplete="one-time-code" required className="h-11 rounded-md border border-border px-3 tracking-[0.2em]" placeholder="123456" />

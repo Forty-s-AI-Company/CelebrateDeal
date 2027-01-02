@@ -355,3 +355,20 @@ it("offers mailbox verification for paid orders without exposing a portal capabi
   const html = renderToStaticMarkup(await PaymentResultPage({}));
   expect(html).toContain("前往學員中心，驗證 Email"); expect(html).toContain('name="grantId"'); expect(html).not.toContain("purpose=checkout"); expect(html).not.toContain("/access?token=");
 });
+
+describe("learner-centre entry left open past its CSRF token", () => {
+  it("explains the stale entry and keeps the page's payment outcome on the form", async () => {
+    const html = renderToStaticMarkup(await PaymentResultPage({ searchParams: Promise.resolve({ payment: "updated", error: "form_expired" }) }));
+    expect(html).toContain("頁面停留太久，為了安全已經失效。請再按一次下方的「前往學員中心，驗證 Email」。");
+    expect(html).toMatch(/<p role="alert"[^>]*>頁面停留太久/u);
+    expect(html).toContain('<input type="hidden" name="payment" value="updated"/>');
+    expect(html).toContain("已收到付款結果");
+  });
+
+  it("adds no notice for other error values and no payment field for an unknown outcome", async () => {
+    const html = renderToStaticMarkup(await PaymentResultPage({ searchParams: Promise.resolve({ payment: "private-marker", error: "other" }) }));
+    expect(html).not.toContain("頁面停留太久");
+    expect(html).not.toContain('name="payment"');
+    expect(html).not.toContain("private-marker");
+  });
+});

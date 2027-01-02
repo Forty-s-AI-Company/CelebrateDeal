@@ -112,4 +112,12 @@ describe("/invitations/accept", () => {
     expect(await render({ token: "synthetic-token", error: "common" })).toContain("這個密碼太常見，請換一個。");
     expect(await render({ token: "synthetic-token", error: "personal" })).toContain("密碼不要包含你的 Email 帳號名稱。");
   });
+
+  it("explains a form left open too long and still offers the same invitation", async () => {
+    const html = await render({ token: "synthetic-token", error: "form_expired" });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("頁面停留太久，為了安全已經失效。請重新確認資料再送出一次。");
+    expect(html).toContain('<input type="hidden" name="token" value="synthetic-token"/>');
+    expect(mocks.findInvitation).toHaveBeenCalledWith(expect.anything(), "synthetic-token");
+  });
 });

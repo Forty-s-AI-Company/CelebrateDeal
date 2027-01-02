@@ -23,6 +23,7 @@ const errorMessages: Record<string, string> = {
   policy_updated: "使用條款或隱私通知已更新，請重新閱讀後再勾選同意。",
   rate_limited: "嘗試次數過多，請稍後再試。",
   temporarily_unavailable: "服務暫時無法使用，請稍後再試。",
+  form_expired: "頁面停留太久，為了安全已經失效。請重新確認資料再送出一次。",
 };
 
 function Shell({ children }: { children: React.ReactNode }) {

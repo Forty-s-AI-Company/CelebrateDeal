@@ -10,5 +10,8 @@ describe("learner UI locale preference",()=>{
 
 it("keeps the current discussion/withdrawal page without accepting data or capability routes",()=>{
  for(const path of ["/portal/teacher/learn/course_a/community/post_a","/portal/teacher/notifications"])expect(safeStudentPortalReturnPath(path)).toBe(path);
+ // A language switch on the sign-out confirmation stays on it (follow-up recheck NIT-1).
+ for(const path of ["/portal/teacher/logout","/portal/teacher/logout/"])expect(safeStudentPortalReturnPath(path)).toBe(path);
+ for(const path of ["/portal/teacher/logout?next=//foreign.example.test","/portal/teacher/logout/extra","/portal/Teacher/logout","/portal/logout/x/y"])expect(safeStudentPortalReturnPath(path)).toBe("/portal/");
  for(const path of ["/portal/teacher/learn/course_a/community/data","/portal/teacher/learn/course_a/community/data/","/portal/teacher/learn/course_a/community/post_a?token=synthetic","/portal/teacher/learn/course_a/notifications/enroll","/portal/teacher/notifications/data","/portal/teacher/../admin"])expect(safeStudentPortalReturnPath(path)).toBe("/portal/");
 });

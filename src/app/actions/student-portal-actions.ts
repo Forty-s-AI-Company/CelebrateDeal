@@ -10,8 +10,11 @@ import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getCanonicalAppUrl } from "@/lib/app-url";
-import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
+import { StudentPortalSlugInput } from "@/lib/student-portal-slug";
+import { studentPortalLogoutConfirmPath } from "@/lib/logout-confirm";
+import { paymentReturnOutcome } from "@/lib/payment-return-outcome";
 import { protectEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { scheduleImmediateEmailDispatch } from "@/lib/email-delivery-immediate";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -27,7 +30,7 @@ import {
 } from "@/lib/student-portal-auth";
 
 const EmailInput = z.string().trim().toLowerCase().email().max(254);
-const SlugInput = z.string().trim().min(1).max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u);
+const SlugInput = StudentPortalSlugInput;
 
 function value(formData: FormData, key: string) {
   const entry = formData.get(key);
@@ -48,7 +51,15 @@ export async function requestMagicLinkAction(
   _previous: StudentPortalActionState,
   formData: FormData,
 ): Promise<StudentPortalActionState> {
-  await assertServerActionSecurity(formData);
+  // A sign-in form left open past its CSRF token reloads its own page (which
+  // issues a fresh token); a returned state would keep the stale token in the
+  // form. Only the validated slug goes into the path, never the email.
+  const staleSlug = SlugInput.safeParse(value(formData, "vendorSlug"));
+  await assertPreSessionFormSecurity(
+    formData,
+    staleSlug.success ? `/portal/${encodeURIComponent(staleSlug.data)}/login?error=form_expired` : "/portal",
+    "/portal/[vendorSlug]/login",
+  );
   const locale=normalizeStudentPortalLocale(value(formData,"locale"));
   const t=(text:string)=>portalText(locale,text);
   const email = EmailInput.safeParse(value(formData, "email"));
@@ -114,15 +125,25 @@ export async function requestMagicLinkAction(
 }
 
 export async function logoutStudentPortalAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
   const vendorSlug = SlugInput.safeParse(value(formData, "vendorSlug"));
+  // A stale token never signs the learner out; the portal's confirmation page
+  // issues a fresh token and asks once more (follow-up review MINOR-1).
+  await assertPreSessionFormSecurity(
+    formData,
+    vendorSlug.success ? studentPortalLogoutConfirmPath(vendorSlug.data) : "/portal",
+    "/portal/[vendorSlug]/logout",
+  );
   await clearStudentPortalSessionCookie();
   redirect(vendorSlug.success ? `/portal/${encodeURIComponent(vendorSlug.data)}/login` : "/portal");
 }
 
 /** An order grant identifies this checkout, but never proves ownership of its email address. */
 export async function enterStudentPortalFromCheckoutAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
+  // A result page left open past its CSRF token goes back to itself with a
+  // plain notice. The order stays out of the URL: the page reads it from the
+  // buyer's grant cookie. Only the page's own whitelisted `payment` value is kept.
+  const payment = paymentReturnOutcome(value(formData, "payment"));
+  await assertPreSessionFormSecurity(formData, `/checkout/result?${payment === "unknown" ? "" : `payment=${payment}&`}error=form_expired`);
   const grantId = value(formData, "grantId");
   if (!grantId || grantId.length > 200) redirect("/checkout/result");
   const db = getDb();

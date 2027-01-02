@@ -13,6 +13,7 @@ const errorMessages: Record<string, string> = {
   temporarily_unavailable: "登入保護服務暫時無法使用，請稍後再試。",
   no_vendor: "此帳號目前沒有可用的商家權限。",
   mfa_required: "此帳號已啟用多因子驗證，請完成驗證後繼續。",
+  expired: "頁面停留太久，為了安全已經失效。請重新輸入 Email 和密碼再登入一次。",
 };
 
 export default async function LoginPage({

@@ -12,6 +12,7 @@ const errorMessages: Record<string, string> = {
   invalid: "請輸入有效的 Email。",
   rate_limited: "申請次數過多，請稍候再試。",
   temporarily_unavailable: "目前無法處理申請，請稍候再試。",
+  expired: "頁面停留太久，為了安全已經失效。請重新輸入 Email 再送出一次。",
 };
 
 export default async function PasswordResetRequestPage({

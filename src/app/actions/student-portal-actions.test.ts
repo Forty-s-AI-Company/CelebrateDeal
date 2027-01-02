@@ -18,7 +18,8 @@ vi.mock("@/lib/db", () => ({ getDb: () => ({ vendor: { findFirst: mocks.vendor }
 
 import * as studentPortalActions from "@/app/actions/student-portal-actions";
 import { STUDENT_PORTAL_INITIAL_STATE } from "@/lib/student-portal-action-state";
-const { logoutStudentPortalAction, requestMagicLinkAction } = studentPortalActions;
+import { InvalidCsrfTokenError } from "@/lib/csrf-error";
+const { enterStudentPortalFromCheckoutAction, logoutStudentPortalAction, requestMagicLinkAction } = studentPortalActions;
 
 function form(values: Record<string, string>) { const data = new FormData(); data.set("_csrf", "csrf"); for (const [key, value] of Object.entries(values)) data.set(key, value); return data; }
 
@@ -142,6 +143,115 @@ describe("student portal actions", () => {
     expect(mocks.security).toHaveBeenCalledOnce();
     expect(mocks.clearCookie).toHaveBeenCalledOnce();
     expect(mocks.redirect).toHaveBeenCalledWith("/portal/teacher/login");
+  });
+
+  describe("sign-in form left open past its CSRF token", () => {
+    beforeEach(() => {
+      mocks.redirect.mockImplementation((url: string) => { throw new Error(`redirect:${url}`); });
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    });
+    afterEach(() => { vi.mocked(console.warn).mockRestore(); mocks.redirect.mockReset(); });
+
+    function expectNoLinkWork() {
+      expect(mocks.rateLimit).not.toHaveBeenCalled();
+      expect(mocks.accountRateLimit).not.toHaveBeenCalled();
+      expect(mocks.vendor).not.toHaveBeenCalled();
+      expect(mocks.createToken).not.toHaveBeenCalled();
+      expect(mocks.emailCreate).not.toHaveBeenCalled();
+      expect(mocks.scheduleImmediate).not.toHaveBeenCalled();
+    }
+
+    it("reloads the vendor's sign-in page with a plain notice and sends nothing", async () => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(requestMagicLinkAction(STUDENT_PORTAL_INITIAL_STATE, form({ email: "student@example.test", vendorSlug: "teacher" }))).rejects.toThrow(
+        /^redirect:\/portal\/teacher\/login\?error=form_expired$/u,
+      );
+      expect(JSON.stringify(mocks.redirect.mock.calls)).not.toContain("student");
+      expect(console.warn).toHaveBeenCalledWith("pre_session_form_token_rejected", { form: "/portal/[vendorSlug]/login" });
+      expectNoLinkWork();
+    });
+
+    it.each(["../admin", "Teacher", "teacher/../x", "a".repeat(121), ""])("falls back to /portal for the invalid slug %j", async (vendorSlug) => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(requestMagicLinkAction(STUDENT_PORTAL_INITIAL_STATE, form({ email: "student@example.test", vendorSlug }))).rejects.toThrow(/^redirect:\/portal$/u);
+      expectNoLinkWork();
+    });
+
+    it("still throws a cross-origin failure unchanged", async () => {
+      mocks.security.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+      await expect(requestMagicLinkAction(STUDENT_PORTAL_INITIAL_STATE, form({ email: "student@example.test", vendorSlug: "teacher" }))).rejects.toThrow(/^Invalid request origin\.$/u);
+      expect(mocks.redirect).not.toHaveBeenCalled();
+      expectNoLinkWork();
+    });
+  });
+
+  describe("sign-out left open past its CSRF token", () => {
+    beforeEach(() => {
+      mocks.redirect.mockImplementation((url: string) => { throw new Error(`redirect:${url}`); });
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    });
+    afterEach(() => { vi.mocked(console.warn).mockRestore(); mocks.redirect.mockReset(); });
+
+    it("asks once more on the vendor's confirmation page and keeps the learner signed in", async () => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(logoutStudentPortalAction(form({ vendorSlug: "teacher" }))).rejects.toThrow(/^redirect:\/portal\/teacher\/logout$/u);
+      expect(mocks.clearCookie).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledWith("pre_session_form_token_rejected", { form: "/portal/[vendorSlug]/logout" });
+    });
+
+    it.each(["../admin", "Teacher", ""])("falls back to /portal for the invalid slug %j without signing out", async (vendorSlug) => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(logoutStudentPortalAction(form({ vendorSlug }))).rejects.toThrow(/^redirect:\/portal$/u);
+      expect(mocks.clearCookie).not.toHaveBeenCalled();
+    });
+
+    it("still throws a cross-origin failure without signing out", async () => {
+      mocks.security.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+      await expect(logoutStudentPortalAction(form({ vendorSlug: "teacher" }))).rejects.toThrow(/^Invalid request origin\.$/u);
+      expect(mocks.clearCookie).not.toHaveBeenCalled();
+      expect(mocks.redirect).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("checkout learner-centre entry left open past its CSRF token", () => {
+    beforeEach(() => {
+      mocks.redirect.mockImplementation((url: string) => { throw new Error(`redirect:${url}`); });
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    });
+    afterEach(() => { vi.mocked(console.warn).mockRestore(); mocks.redirect.mockReset(); });
+
+    it("returns to the result page with a plain notice, its payment outcome and no order data", async () => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(enterStudentPortalFromCheckoutAction(form({ grantId: "synthetic-grant-id", payment: "updated" }))).rejects.toThrow(
+        /^redirect:\/checkout\/result\?payment=updated&error=form_expired$/u,
+      );
+      expect(JSON.stringify(mocks.redirect.mock.calls)).not.toContain("synthetic-grant-id");
+      expect(mocks.vendor).not.toHaveBeenCalled();
+    });
+
+    it.each(["private-marker", "updated&grant=x", ""])("drops the unlisted payment value %j", async (payment) => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(enterStudentPortalFromCheckoutAction(form({ grantId: "synthetic-grant-id", payment }))).rejects.toThrow(
+        /^redirect:\/checkout\/result\?error=form_expired$/u,
+      );
+      expect(mocks.vendor).not.toHaveBeenCalled();
+    });
+
+    it("still throws a cross-origin failure unchanged", async () => {
+      mocks.security.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+      await expect(enterStudentPortalFromCheckoutAction(form({ grantId: "synthetic-grant-id" }))).rejects.toThrow(/^Invalid request origin\.$/u);
+      expect(mocks.redirect).not.toHaveBeenCalled();
+      expect(mocks.vendor).not.toHaveBeenCalled();
+    });
   });
 });
 

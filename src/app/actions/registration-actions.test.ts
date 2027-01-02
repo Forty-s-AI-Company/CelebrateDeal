@@ -14,6 +14,7 @@ vi.mock("@/lib/db", () => ({ getDb: () => ({ $transaction: mocks.transaction, au
 import { registerAction } from "./registration-actions";
 import { merchantRegistrationPolicyVersions } from "@/lib/public-policy-content";
 import { createMerchantRegistrationInvite } from "@/lib/merchant-registration-invite";
+import { InvalidCsrfTokenError } from "@/lib/csrf-error";
 const policy = merchantRegistrationPolicyVersions();
 function form(extra: Record<string, string | undefined> = {}) { const data = new FormData(); for (const [k,v] of Object.entries({ name: "Owner", workspaceName: "Workspace", email: "Owner@Example.test", password: "  synthetic password  ", acceptPolicies: "on", policyVersion: policy.consentVersion, ...extra })) if (v !== undefined) data.set(k,v); return data; }
 beforeEach(() => {
@@ -298,5 +299,54 @@ describe("staging first-success Turnstile exemption (invite-only)", () => {
     await expect(registerAction(form({ invite: invite.token, email: runnerEmail }))).rejects.toThrow("redirect:/welcome");
     expect(mocks.turnstile).toHaveBeenCalledOnce();
     expect(JSON.stringify(mocks.audit.mock.calls)).not.toContain("first_success_exempt");
+  });
+});
+
+describe("registration form left open past its CSRF token", () => {
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    vi.stubEnv("CSRF_SECRET", "synthetic-registration-invite-secret-32-bytes");
+    vi.stubEnv("REGISTRATION_MODE", "");
+    warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => warn.mockRestore());
+  const nothingRan = () => {
+    expect(mocks.revoked).not.toHaveBeenCalled();
+    expect(mocks.limit).not.toHaveBeenCalled();
+    expect(mocks.turnstile).not.toHaveBeenCalled();
+    expect(mocks.hash).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.schedule).not.toHaveBeenCalled();
+    expect(mocks.session).not.toHaveBeenCalled();
+  };
+
+  it("sends the invited person back to the same invitation with a plain notice and nothing they typed", async () => {
+    const { token } = createMerchantRegistrationInvite({ email: "owner@example.test" });
+    mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+    const error = await registerAction(form({ invite: token })).then(() => new Error("no redirect"), (caught: unknown) => caught as Error);
+    expect(error.message).toBe(`redirect:/register?error=form_expired&invite=${encodeURIComponent(token)}`);
+    expect(error.message.replace(encodeURIComponent(token), "")).not.toMatch(/owner|workspace|synthetic|password/iu);
+    expect(warn).toHaveBeenCalledWith("pre_session_form_token_rejected", { form: "/register" });
+    nothingRan();
+  });
+
+  it.each(["not-a-token", "v1.forged.signature", ""])("drops the unusable invitation %j from the redirect", async (invite) => {
+    mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+    await expect(registerAction(form({ invite }))).rejects.toThrow(/^redirect:\/register\?error=form_expired$/u);
+    nothingRan();
+  });
+
+  it("uses the same plain notice in open registration", async () => {
+    vi.stubEnv("REGISTRATION_MODE", "open");
+    mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+    await expect(registerAction(form())).rejects.toThrow(/^redirect:\/register\?error=form_expired$/u);
+    nothingRan();
+  });
+
+  it("still throws a cross-origin failure unchanged", async () => {
+    mocks.security.mockRejectedValueOnce(new Error("Invalid request origin."));
+    await expect(registerAction(form())).rejects.toThrow(/^Invalid request origin\.$/u);
+    expect(warn).not.toHaveBeenCalled();
+    nothingRan();
   });
 });
