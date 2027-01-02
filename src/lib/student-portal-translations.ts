@@ -171,6 +171,7 @@ export const PORTAL_ENGLISH_COPY:Readonly<Record<string,string>>=Object.freeze({
   "請確認 Email 格式後再試一次。": "Check your email format and try again.",
   "申請次數較多，請稍後再試。": "Too many requests. Please try again later.",
   "如果這個 Email 有可存取的內容，我們已寄出 15 分鐘有效的安全連結。": "If this email has accessible content, we have sent a secure link valid for 15 minutes.",
-  "登入連結無效或已過期，請重新申請。": "This sign-in link is invalid or expired. Request a new one."
+  "登入連結無效或已過期，請重新申請。": "This sign-in link is invalid or expired. Request a new one.",
+  "頁面停留太久，為了安全已經失效。請重新輸入 Email 再送出一次。": "This page was open too long and has expired for your security. Enter your email and submit again."
 });
 export function portalText(locale:StudentPortalLocale,text:string):string{return locale==="en"&&Object.hasOwn(PORTAL_ENGLISH_COPY,text)?PORTAL_ENGLISH_COPY[text]??text:text;}

@@ -19,7 +19,6 @@ import { getCanonicalAppUrl } from "@/lib/app-url";
 import { auditSnapshot, writeAuditLog } from "@/lib/audit";
 import { getLoginSourceLimit, loginAuditEmail, loginSourceEmailRateLimitKey, MAX_LOGIN_EMAIL_LENGTH } from "@/lib/auth-rate-limits";
 import { assertServerActionSecurity } from "@/lib/csrf";
-import { InvalidCsrfTokenError } from "@/lib/csrf-error";
 import { getDb } from "@/lib/db";
 import { isAllowedSmokeTestRecipient } from "@/lib/email";
 import { isPasswordResetSmokeEnabled } from "@/lib/password-reset-smoke-policy";
@@ -29,6 +28,7 @@ import {
   verifyTotpCode,
 } from "@/lib/mfa";
 import { reencryptLegacyMfaSecret } from "@/lib/mfa-secret-rotation";
+import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
 import { captureOperationalError } from "@/lib/monitoring";
 import { hashPasswordAsync, verifyPasswordAsync } from "@/lib/password";
 import { passwordPolicyErrorCode, validateNewPassword } from "@/lib/password-policy";
@@ -60,28 +60,6 @@ function safeInternalPath(value: string, fallback = "/admin/billing/dashboard") 
 
 function forwardedRequestHeaders(headerStore: Awaited<ReturnType<typeof headers>>) {
   return copyTrustedClientIpHeaders(headerStore);
-}
-
-/**
- * A sign-in, password-reset or MFA form left open longer than the CSRF token
- * lives (2 hours) fails only the token check. The visitor goes back to the
- * form with an error code instead of the generic error page; nothing else in
- * the action runs. Every other failure, the cross-origin check included,
- * still throws unchanged.
- * redirect() stays outside the try block (it throws NEXT_REDIRECT).
- */
-async function assertPreSessionFormSecurity(formData: FormData, staleFormPath: string) {
-  let staleToken = false;
-  try {
-    await assertServerActionSecurity(formData);
-  } catch (error) {
-    if (!(error instanceof InvalidCsrfTokenError)) throw error;
-    staleToken = true;
-  }
-  // No personal data: a spike here for every visitor points at a CSRF_SECRET
-  // mismatch or clock skew rather than forms left open (review MINOR-1).
-  if (staleToken) console.warn("pre_session_form_token_rejected", { form: staleFormPath.split("?")[0] });
-  if (staleToken) redirect(staleFormPath);
 }
 
 function loginStaleFormPath(formData: FormData) {
@@ -358,9 +336,14 @@ export async function switchFromMfaEnrollmentGateAction(formData: FormData) {
   redirect(switched ? "/dashboard" : mfaEnrollmentGatePath());
 }
 
+/** Only these reasons travel back to /mfa/verify; anything else is dropped (review NIT-2). */
+const MFA_VERIFY_REASONS = new Set(["step_up"]);
+
 export async function verifyMfaAction(formData: FormData) {
   const next = safeInternalPath(text(formData, "next", "/admin/billing/dashboard"));
-  await assertPreSessionFormSecurity(formData, `/mfa/verify?error=expired&next=${encodeURIComponent(next)}`);
+  const reason = text(formData, "reason");
+  const reasonQuery = MFA_VERIFY_REASONS.has(reason) ? `reason=${reason}&` : "";
+  await assertPreSessionFormSecurity(formData, `/mfa/verify?${reasonQuery}error=expired&next=${encodeURIComponent(next)}`);
   const auth = await requireAuth({ allowUnverifiedMfa: true });
   const code = text(formData, "code");
   if (!auth.user.mfaFactor) redirect(withMfaReturnPath("/mfa/setup", next));

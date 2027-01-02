@@ -8144,6 +8144,29 @@ describe("pre-session forms left open past the CSRF token lifetime", () => {
     expect(mocks.markCurrentSessionMfaVerified).not.toHaveBeenCalled();
   });
 
+  it("keeps the step-up reason on the stale MFA redirect", async () => {
+    mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+    const formData = mfaVerifyFormData("123456", "/affiliates/commissions");
+    formData.set("reason", "step_up");
+
+    await expect(verifyMfaAction(formData)).rejects.toThrow(
+      /^redirect:\/mfa\/verify\?reason=step_up&error=expired&next=%2Faffiliates%2Fcommissions$/u,
+    );
+    expect(mocks.requireAuth).not.toHaveBeenCalled();
+    expect(mocks.markCurrentSessionMfaVerified).not.toHaveBeenCalled();
+  });
+
+  it.each(["other", "step_up&next=//evil.example", "STEP_UP", ""])(
+    "drops the unlisted reason %j from the stale MFA redirect",
+    async (reason) => {
+      mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
+      const formData = mfaVerifyFormData("123456", "/orders");
+      formData.set("reason", reason);
+
+      await expect(verifyMfaAction(formData)).rejects.toThrow(/^redirect:\/mfa\/verify\?error=expired&next=%2Forders$/u);
+    },
+  );
+
   it("replaces an unsafe MFA destination on the stale redirect", async () => {
     mocks.assertServerActionSecurity.mockRejectedValueOnce(new InvalidCsrfTokenError());
 

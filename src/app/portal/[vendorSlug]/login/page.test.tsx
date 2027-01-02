@@ -29,4 +29,19 @@ describe("student portal login page", () => {
     expect(html).toContain("不會透露這個 Email 是否已存在");
     expect(html).toContain('data-vendor="teacher"');
   });
+  it("explains a sign-in form left open too long apart from an expired link", async () => {
+    const stale = renderToStaticMarkup(await StudentPortalLoginPage({ params: Promise.resolve({ vendorSlug: "teacher" }), searchParams: Promise.resolve({ error: "form_expired" }) }));
+    expect(stale).toContain('role="alert"');
+    expect(stale).toContain("頁面停留太久，為了安全已經失效。請重新輸入 Email 再送出一次。");
+    expect(stale).not.toContain("登入連結無效或已過期");
+    const link = renderToStaticMarkup(await StudentPortalLoginPage({ params: Promise.resolve({ vendorSlug: "teacher" }), searchParams: Promise.resolve({ error: "invalid_or_expired" }) }));
+    expect(link).toContain("登入連結無效或已過期，請重新申請。");
+    expect(link).not.toContain("頁面停留太久");
+  });
+  it("translates the stale-form notice for English learners", async () => {
+    mocks.locale.mockResolvedValue("en");
+    const html = renderToStaticMarkup(await StudentPortalLoginPage({ params: Promise.resolve({ vendorSlug: "teacher" }), searchParams: Promise.resolve({ error: "form_expired" }) }));
+    expect(html).toContain("This page was open too long and has expired for your security.");
+    expect(html).not.toContain("頁面停留太久");
+  });
 });

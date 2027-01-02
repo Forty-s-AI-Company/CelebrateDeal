@@ -37,6 +37,7 @@ export default async function MfaVerifyPage({
         <form action={verifyMfaAction} className="grid gap-4">
           <CsrfField />
           <input type="hidden" name="next" value={safeNextPath(params.next)} />
+          {params.reason === "step_up" ? <input type="hidden" name="reason" value="step_up" /> : null}
           <label className="grid gap-1.5 text-sm font-medium text-slate-700">
             驗證碼
             <input name="code" autoComplete="one-time-code" required className="h-11 rounded-md border border-border px-3 tracking-[0.2em]" placeholder="123456" />

@@ -7,8 +7,8 @@ import { z } from "zod";
 import { LEGACY_VENDOR_COOKIE, createUserSession } from "@/lib/auth";
 import { writeSessionCookie } from "@/lib/session-cookie";
 import { getCanonicalAppUrl } from "@/lib/app-url";
-import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
 import { hashPasswordAsync } from "@/lib/password";
 import { PASSWORD_INPUT_LIMIT, validateNewPassword } from "@/lib/password-policy";
 import { merchantRegistrationPolicyVersions } from "@/lib/public-policy-content";
@@ -69,8 +69,20 @@ function transactionFailurePath(error: unknown, failure: (error: string) => stri
   return failure(duplicate ? "exists" : "temporarily_unavailable");
 }
 
+/**
+ * Where a registration form left open past its CSRF token goes. A correctly
+ * signed invitation stays in the URL so the invited person gets the form back
+ * (a pure signature check; the page and the next submission re-check
+ * revocation). Nothing the visitor typed is carried over.
+ */
+function registrationStaleFormPath(formData: FormData) {
+  const inviteToken = formData.get("invite");
+  const invite = verifyMerchantRegistrationInvite(inviteToken) && typeof inviteToken === "string" ? `&invite=${encodeURIComponent(inviteToken)}` : "";
+  return `/register?error=form_expired${invite}`;
+}
+
 export async function registerAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
+  await assertPreSessionFormSecurity(formData, registrationStaleFormPath(formData));
   const { inviteOnly, invite, retryQuery } = await resolveRegistrationInvite(formData);
   const failure = (error: string) => `/register?error=${error}${retryQuery}`;
   // F-114: the merchant must accept the terms and privacy policy. The stored

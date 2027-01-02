@@ -12,6 +12,7 @@ import { z } from "zod";
 import { getCanonicalAppUrl } from "@/lib/app-url";
 import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
+import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
 import { protectEmailDeliveryPayload } from "@/lib/email-delivery-pii";
 import { scheduleImmediateEmailDispatch } from "@/lib/email-delivery-immediate";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -48,7 +49,15 @@ export async function requestMagicLinkAction(
   _previous: StudentPortalActionState,
   formData: FormData,
 ): Promise<StudentPortalActionState> {
-  await assertServerActionSecurity(formData);
+  // A sign-in form left open past its CSRF token reloads its own page (which
+  // issues a fresh token); a returned state would keep the stale token in the
+  // form. Only the validated slug goes into the path, never the email.
+  const staleSlug = SlugInput.safeParse(value(formData, "vendorSlug"));
+  await assertPreSessionFormSecurity(
+    formData,
+    staleSlug.success ? `/portal/${encodeURIComponent(staleSlug.data)}/login?error=form_expired` : "/portal",
+    "/portal/[vendorSlug]/login",
+  );
   const locale=normalizeStudentPortalLocale(value(formData,"locale"));
   const t=(text:string)=>portalText(locale,text);
   const email = EmailInput.safeParse(value(formData, "email"));

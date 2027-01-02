@@ -18,6 +18,7 @@ vi.mock("@/lib/db", () => ({ getDb: () => ({ vendor: { findFirst: mocks.vendor }
 
 import * as studentPortalActions from "@/app/actions/student-portal-actions";
 import { STUDENT_PORTAL_INITIAL_STATE } from "@/lib/student-portal-action-state";
+import { InvalidCsrfTokenError } from "@/lib/csrf-error";
 const { logoutStudentPortalAction, requestMagicLinkAction } = studentPortalActions;
 
 function form(values: Record<string, string>) { const data = new FormData(); data.set("_csrf", "csrf"); for (const [key, value] of Object.entries(values)) data.set(key, value); return data; }
@@ -142,6 +143,49 @@ describe("student portal actions", () => {
     expect(mocks.security).toHaveBeenCalledOnce();
     expect(mocks.clearCookie).toHaveBeenCalledOnce();
     expect(mocks.redirect).toHaveBeenCalledWith("/portal/teacher/login");
+  });
+
+  describe("sign-in form left open past its CSRF token", () => {
+    beforeEach(() => {
+      mocks.redirect.mockImplementation((url: string) => { throw new Error(`redirect:${url}`); });
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    });
+    afterEach(() => { vi.mocked(console.warn).mockRestore(); mocks.redirect.mockReset(); });
+
+    function expectNoLinkWork() {
+      expect(mocks.rateLimit).not.toHaveBeenCalled();
+      expect(mocks.accountRateLimit).not.toHaveBeenCalled();
+      expect(mocks.vendor).not.toHaveBeenCalled();
+      expect(mocks.createToken).not.toHaveBeenCalled();
+      expect(mocks.emailCreate).not.toHaveBeenCalled();
+      expect(mocks.scheduleImmediate).not.toHaveBeenCalled();
+    }
+
+    it("reloads the vendor's sign-in page with a plain notice and sends nothing", async () => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(requestMagicLinkAction(STUDENT_PORTAL_INITIAL_STATE, form({ email: "student@example.test", vendorSlug: "teacher" }))).rejects.toThrow(
+        /^redirect:\/portal\/teacher\/login\?error=form_expired$/u,
+      );
+      expect(JSON.stringify(mocks.redirect.mock.calls)).not.toContain("student");
+      expect(console.warn).toHaveBeenCalledWith("pre_session_form_token_rejected", { form: "/portal/[vendorSlug]/login" });
+      expectNoLinkWork();
+    });
+
+    it.each(["../admin", "Teacher", "teacher/../x", "a".repeat(121), ""])("falls back to /portal for the invalid slug %j", async (vendorSlug) => {
+      mocks.security.mockRejectedValueOnce(new InvalidCsrfTokenError());
+
+      await expect(requestMagicLinkAction(STUDENT_PORTAL_INITIAL_STATE, form({ email: "student@example.test", vendorSlug }))).rejects.toThrow(/^redirect:\/portal$/u);
+      expectNoLinkWork();
+    });
+
+    it("still throws a cross-origin failure unchanged", async () => {
+      mocks.security.mockRejectedValueOnce(new Error("Invalid request origin."));
+
+      await expect(requestMagicLinkAction(STUDENT_PORTAL_INITIAL_STATE, form({ email: "student@example.test", vendorSlug: "teacher" }))).rejects.toThrow(/^Invalid request origin\.$/u);
+      expect(mocks.redirect).not.toHaveBeenCalled();
+      expectNoLinkWork();
+    });
   });
 });
 

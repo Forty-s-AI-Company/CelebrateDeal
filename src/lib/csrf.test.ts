@@ -272,6 +272,7 @@ describe("assertServerActionSecurity", () => {
       expect(error).toBeInstanceOf(InvalidCsrfTokenError);
       expect(error).toBeInstanceOf(InvalidCsrfTokenErrorFromModule);
       expect((error as Error).message).toBe("Invalid CSRF token.");
+      expect((error as Error).name).toBe("InvalidCsrfTokenError");
     }
   });
 
@@ -283,6 +284,7 @@ describe("assertServerActionSecurity", () => {
     const error = await assertServerActionSecurity(formData).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(InvalidCsrfTokenError);
+    expect((error as Error).name).toBe("Error");
     expect((error as Error).message).toBe("Invalid request origin.");
   });
 });

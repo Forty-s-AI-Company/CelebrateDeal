@@ -78,6 +78,14 @@ describe("/register in invite mode (default)", () => {
     expect(exists).toContain('name="invite"');
   });
 
+  it("explains a form left open too long and keeps the invitation on the form", async () => {
+    const { token } = createMerchantRegistrationInvite({ email: "owner@example.test" });
+    const html = await render({ invite: token, error: "form_expired" });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("頁面停留太久，為了安全已經失效。請重新填寫資料再送出一次。");
+    expect(html).toContain(`<input type="hidden" name="invite" value="${token}"/>`);
+  });
+
   it("explains a revoked invitation instead of rendering the form", async () => {
     const invite = createMerchantRegistrationInvite({ email: "owner@example.test" });
     db.findRevocation.mockResolvedValue({ id: "audit-revoked" });
@@ -180,6 +188,7 @@ describe("/register bot protection and verification notice", () => {
   it.each([
     ["turnstile_failed", "請先完成「確認你是真人」的驗證，再重新送出。"],
     ["turnstile_unavailable", "真人驗證服務暫時無法連線，請稍後再試。"],
+    ["form_expired", "頁面停留太久，為了安全已經失效。請重新填寫資料再送出一次。"],
   ])("explains the %s error", async (error, message) => {
     expect(await render({ error })).toContain(message);
   });

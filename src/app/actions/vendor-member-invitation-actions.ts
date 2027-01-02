@@ -4,10 +4,10 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getCanonicalAppUrl } from "@/lib/app-url";
 import { getCurrentAuth } from "@/lib/auth";
-import { assertServerActionSecurity } from "@/lib/csrf";
 import { getDb } from "@/lib/db";
 import { hashPasswordAsync } from "@/lib/password";
 import { passwordPolicyErrorCode, validateNewPassword } from "@/lib/password-policy";
+import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
 import { scheduleRegistrationPolicyConsentCopies } from "@/lib/policy-consent-copy";
 import { merchantRegistrationPolicyVersions } from "@/lib/public-policy-content";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -32,8 +32,16 @@ function acceptPath(token: string, error: string) {
  * role and address come from the stored invitation, never from the form.
  */
 export async function acceptVendorMemberInvitationAction(formData: FormData) {
-  await assertServerActionSecurity(formData);
   const token = text(formData, "token");
+  // A form left open past its CSRF token goes back to the same invitation
+  // (encoded, length-bounded like every other redirect here). The typed
+  // password and name are never carried over.
+  const usableToken = token && token.length <= 256 ? token : "";
+  await assertPreSessionFormSecurity(
+    formData,
+    usableToken ? acceptPath(usableToken, "form_expired") : "/invitations/accept?error=form_expired",
+    "/invitations/accept",
+  );
   if (!token || token.length > 256) redirect("/invitations/accept?error=invalid");
 
   const incoming = await headers();
