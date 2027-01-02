@@ -10,6 +10,8 @@ import { courseLedgerMonthWhere, readCourseSharesOfMonth } from "@/lib/course-sh
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 
+import { SettlementsLink } from "../settlements-link";
+
 function statusTone(status: string) {
   if (status === "paid") return "green" as const;
   if (status === "void") return "orange" as const;
@@ -90,6 +92,11 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
     .filter((share) => payout.payer === null || (share.recipientRole === payout.recipientRole && share.payer === payout.payer))
     .reduce((sum, share) => sum + share.amountCents, 0);
   const reconciled = period !== null && ledgerBalance === payout.commissionAmountCents;
+  // A23 review MINOR-1: whether the platform collected this month, as its lock recorded it. A month the merchant
+  // collected itself has no payout to take fees and students' shares from. NULL (older rows) explains nothing.
+  const monthMode = payout.payer === "settlement"
+    ? (await db.settlement.findFirst({ where: { vendorId: vendor.id, monthKey: payout.monthKey }, select: { coursePromoterPayer: true } }))?.coursePromoterPayer ?? null
+    : null;
 
   return (
     <>
@@ -98,12 +105,23 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
       <div className="mb-6 grid gap-4 md:grid-cols-4">
         <Card><p className="text-sm text-slate-500">收款人</p><p className="mt-2 break-words font-semibold text-slate-950">{payout.recipient.vendorMember.user.name}</p><p className="mt-1 text-sm text-slate-600">{coursePayoutRoleLabel(payout.recipientRole)}</p></Card>
         <Card><p className="text-sm text-slate-500">銷售總額</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.grossSalesAmountCents == null ? "未知" : formatCurrency(payout.grossSalesAmountCents)}</p></Card>
-        <Card><p className="text-sm text-slate-500">參考淨額</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.netReferenceAmountCents == null ? "未知" : formatCurrency(payout.netReferenceAmountCents)}</p></Card>
+        <Card><p className="text-sm text-slate-500">參考淨額</p><p className="mt-2 text-xl font-bold text-slate-950">{payout.netReferenceAmountCents == null ? "未知" : formatCurrency(payout.netReferenceAmountCents)}</p><p className="mt-1 text-xs text-slate-500">銷售總額扣掉金流手續費和退款，只供參考</p></Card>
         <Card><p className="text-sm text-slate-500">分潤金額</p><p className="mt-2 text-xl font-bold text-slate-950">{formatCurrency(payout.finalAmountCents)}</p><p className="mt-1 text-xs text-slate-500">分潤 {formatCurrency(payout.commissionAmountCents)} · 調整 {formatCurrency(payout.adjustmentAmountCents)}</p></Card>
       </div>
       <Card className="mb-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div><h2 className="font-semibold text-slate-950">{coursePayoutPayerLabel(payout.payer)}</h2><p className="mt-1 break-words text-sm text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? ""}{payout.paidAt ? ` · ${formatDateTime(payout.paidAt)}` : ""}</p></div>
+          <div>
+            <h2 className="font-semibold text-slate-950">{coursePayoutPayerLabel(payout.payer, monthMode === "platform")}</h2>
+            <p className="mt-1 break-words text-sm text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? ""}{payout.paidAt ? ` · ${formatDateTime(payout.paidAt)}` : ""}</p>
+            {monthMode === "platform" ? (
+              <p className="mt-1 text-sm text-slate-600">
+                這是講師分到的金額，還沒扣金流手續費。商家實際收到的撥款是整月銷售額扣掉金流手續費和學生分潤，請看
+                <SettlementsLink vendor={vendor} href={`/billing/settlements#settlement-${encodeURIComponent(payout.monthKey)}`}>{`${payout.monthKey} 月結`}</SettlementsLink>。
+              </p>
+            ) : monthMode === "merchant" ? (
+              <p className="mt-1 text-sm text-slate-600">這個月由商家自己收款，平台沒有撥款，也不會從撥款扣學生分潤。</p>
+            ) : null}
+          </div>
           {payout.payer === "platform" ? <Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge> : null}
         </div>
       </Card>

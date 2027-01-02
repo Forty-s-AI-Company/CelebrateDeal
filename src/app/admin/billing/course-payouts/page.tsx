@@ -10,6 +10,11 @@ import { formatCurrency, formatDateTime } from "@/lib/format";
 
 const MINIMUM = formatCurrency(COURSE_PROMOTER_MIN_PAYOUT_CENTS);
 const RECORDED_ROWS_SHOWN = 100;
+/**
+ * The minimum applies to one team membership (readPromoterBalances), not to the person: a student
+ * in two teams of the same merchant has two balances, two cards and two transfers.
+ */
+const PAYOUT_UNIT_RULE = `每位學生在每個團隊分開累積，滿 ${MINIMUM} 才匯款；同一位學生參加兩個團隊，會分成兩張卡片、兩筆匯款。`;
 
 const errorMessages: Record<string, string> = {
   invalid_outcome: "請填寫匯款編號或作廢原因，資料未儲存。",
@@ -58,10 +63,10 @@ export default async function AdminCoursePayoutsPage({
 
   return (
     <>
-      <PageHeader title="課程分潤應付" description={`學生推廣課程的分潤，已從商家月結扣下，由平台匯給學生。每位學生累積滿 ${MINIMUM} 後一次匯款。`} />
+      <PageHeader title="課程分潤應付" description={`學生推廣課程的分潤，已從商家月結扣下，由平台匯給學生。${PAYOUT_UNIT_RULE}`} />
       {error ? <p className="mb-6 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{errorMessages[error] ?? "課程出款操作未完成，請重新整理後依目前狀態處理。"}</p> : null}
       <div className="mb-6 grid gap-4 md:grid-cols-3">
-        <Card><p className="text-sm font-medium text-slate-500">可匯款學生</p><p className="mt-2 text-3xl font-bold text-slate-950">{payable.length}</p></Card>
+        <Card><p className="text-sm font-medium text-slate-500">可匯款筆數</p><p className="mt-2 text-3xl font-bold text-slate-950">{payable.length}</p></Card>
         <Card><p className="text-sm font-medium text-slate-500">可匯款金額</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(total(payable))}</p></Card>
         <Card><p className="text-sm font-medium text-slate-500">還不能匯款</p><p className="mt-2 text-3xl font-bold text-slate-950">{formatCurrency(total(unpaid.filter((balance) => balance.state !== "payable")))}</p></Card>
       </div>

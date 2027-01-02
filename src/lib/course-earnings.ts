@@ -31,6 +31,8 @@ export type CourseEarningItem = {
   allocationId: string;
   occurredAt: Date;
   courseName: string;
+  /** The team the share was earned in: one of the member's own memberships. */
+  teamName: string;
   /** What the buyer paid for the course. */
   priceCents: number;
   shareBps: number;
@@ -57,6 +59,22 @@ export type CourseEarnings = {
     lifetimeCents: number;
   };
   minimumPayoutCents: number;
+  /**
+   * What `totals.accumulatingCents` is made of. The minimum applies to each team membership on its own
+   * (readPromoterBalances), so one total cannot say what waits and what is owed back. Read-only, for the hint.
+   */
+  accumulation: {
+    /** Team memberships with locked, unpaid months, whatever their state. With two a member can see money payable and money accumulating at once. */
+    unpaidTeamCount: number;
+    /** Teams below the minimum with a positive balance. */
+    waitingTeamCount: number;
+    /** Their balances added up (>= 0). */
+    waitingCents: number;
+    /** What teams with a negative balance take back from their later shares (>= 0). `accumulatingCents` = `waitingCents` - this. */
+    owedBackCents: number;
+    /** A waiting team has reached the minimum but refunds that are not locked yet take it below. */
+    heldByRefund: boolean;
+  };
   items: CourseEarningItem[];
   page: number;
   pageSize: number;
@@ -87,7 +105,8 @@ export async function readCourseEarnings(
 ): Promise<CourseEarnings> {
   const { vendorId, vendorMemberId } = input;
   const pageSize = Math.min(MAX_PAGE_SIZE, positiveInteger(input.pageSize, DEFAULT_PAGE_SIZE));
-  const memberships = await db.teamMembership.findMany({ where: { vendorId, vendorMemberId }, select: { id: true } });
+  const memberships = await db.teamMembership.findMany({ where: { vendorId, vendorMemberId }, select: { id: true, team: { select: { name: true } } } });
+  const teamNameOf = new Map(memberships.map((membership) => [membership.id, membership.team.name]));
   const membershipIds = memberships.map((membership) => membership.id);
   const scope = { vendorId, recipientMembershipId: { in: membershipIds }, recipientRole: "promoter" };
   const [open, credits, balances, payouts, itemCount] = await Promise.all([
@@ -101,7 +120,17 @@ export async function readCourseEarnings(
   const sum = (values: Iterable<number>) => [...values].reduce((total, value) => total + value, 0);
   const pendingConfirmationCents = sum(open.map((share) => share.amountCents)) + sum(credits.values());
   const payableCents = sum(balances.filter((balance) => balance.state === "payable").map((balance) => balance.unpaidCents));
-  const accumulatingCents = sum(balances.filter((balance) => balance.state === "accumulating").map((balance) => balance.unpaidCents));
+  const accumulatingBalances = balances.filter((balance) => balance.state === "accumulating");
+  const accumulatingCents = sum(accumulatingBalances.map((balance) => balance.unpaidCents));
+  const waiting = accumulatingBalances.filter((balance) => balance.unpaidCents > 0);
+  const accumulation = {
+    unpaidTeamCount: balances.length,
+    waitingTeamCount: waiting.length,
+    waitingCents: sum(waiting.map((balance) => balance.unpaidCents)),
+    owedBackCents: 0 - sum(accumulatingBalances.filter((balance) => balance.unpaidCents < 0).map((balance) => balance.unpaidCents)),
+    // Accumulating at or above the minimum means its known deductions took it below (readPromoterBalances).
+    heldByRefund: waiting.some((balance) => balance.unpaidCents >= COURSE_PROMOTER_MIN_PAYOUT_CENTS),
+  };
   const disputeHeldCents = sum(balances.filter((balance) => balance.state === "dispute_open").map((balance) => balance.unpaidCents));
   const paidByMerchantCents = sum(payouts.filter((payout) => payout.payer === "merchant").map((payout) => payout.finalAmountCents));
   const paidCents = sum(payouts.filter((payout) => payout.status === "paid").map((payout) => payout.finalAmountCents));
@@ -134,12 +163,14 @@ export async function readCourseEarnings(
       lifetimeCents: pendingConfirmationCents + payableCents + accumulatingCents + disputeHeldCents + paidByMerchantCents + paidCents,
     },
     minimumPayoutCents: COURSE_PROMOTER_MIN_PAYOUT_CENTS,
+    accumulation,
     items: allocations.map((allocation) => {
       const month = accrualMonthOf(allocation);
       return {
         allocationId: allocation.id,
         occurredAt: allocation.paymentTransaction.occurredAt,
         courseName: allocation.product.name,
+        teamName: teamNameOf.get(allocation.recipientMembershipId)!,
         priceCents: allocation.grossAmountCents,
         shareBps: allocation.shareBps,
         amountCents: allocation.amountCents,

@@ -10,9 +10,9 @@ import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { Badge, Card, PageHeader } from "@/components/ui";
 import { ADMIN_AFFILIATE_COMMISSIONS_PATH, COMMISSION_VOID_ERROR_MESSAGES, COMMISSION_VOID_RESULTS, findVoidedCommission, openCommissionDisputeSql, type CommissionVoidResult } from "@/lib/admin-affiliate-commissions";
-import { auditActionLabel, auditActorLabel } from "@/lib/audit-action-labels";
+import { auditActionLabel, auditActorLabel, auditTargetTypeLabel } from "@/lib/audit-action-labels";
 import { requireFinanceAdmin } from "@/lib/auth";
-import { statusLabel } from "@/lib/status-labels";
+import { paymentProviderLabel, statusLabel } from "@/lib/status-labels";
 import { getDb } from "@/lib/db";
 import { formatCurrency, formatDateTime } from "@/lib/format";
 import { ledgerCentsToNumber, sumLedgerCents } from "@/lib/ledger-cents";
@@ -306,10 +306,10 @@ export default async function AdminBillingDashboardPage({
             <tbody className="divide-y divide-border">
               {webhookEvents.map((event) => (
                 <tr key={event.id} className="hover:bg-slate-50/70">
-                  <td className="px-4 py-3 font-semibold text-slate-950">{event.provider}</td>
+                  <td className="px-4 py-3 font-semibold text-slate-950">{paymentProviderLabel(event.provider)}</td>
                   <td className="px-4 py-3">
                     <Link href={`/admin/billing/webhooks/${event.id}`} className="font-mono text-xs font-semibold text-primary hover:underline">{event.eventId}</Link>
-                    <p className="mt-1 text-xs text-slate-500">{event.eventType}</p>
+                    <p className="mt-1 text-xs text-slate-500">{statusLabel("webhookEventType", event.eventType)}</p>
                   </td>
                   <td className="px-4 py-3">{event.vendor?.name ?? "-"}</td>
                   <td className="px-4 py-3"><Badge tone={statusTone(event.status)}>{statusLabel("finance", event.status)}</Badge></td>
@@ -346,7 +346,7 @@ export default async function AdminBillingDashboardPage({
             <div key={log.id} className="grid gap-2 rounded-lg border border-border p-3 md:grid-cols-[1fr_auto] md:items-center">
               <div>
                 <p className="font-semibold text-slate-950">{auditActionLabel(log.action)}</p>
-                <p className="mt-1 text-sm text-slate-500">{log.targetType} · {log.targetId ?? "-"} · {auditActorLabel(log.actorLabel) ?? log.actorLabel ?? "系統"}</p>
+                <p className="mt-1 text-sm text-slate-500">{auditTargetTypeLabel(log.targetType)} · {log.targetId ?? "-"} · {auditActorLabel(log.actorLabel) ?? log.actorLabel ?? "系統"}</p>
               </div>
               <p className="text-sm text-slate-500">{formatDateTime(log.createdAt)}</p>
             </div>

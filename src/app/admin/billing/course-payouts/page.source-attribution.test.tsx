@@ -71,6 +71,10 @@ describe("platform course payout page (A22-06)", () => {
     expect(payable).toContain("記錄已匯款");
 
     expect(cardOf(html, "B")).toContain("累積中，未滿 NT$500");
+    // A23: the minimum is per team membership (readPromoterBalances), so the page must not say "per student".
+    expect(html).toContain("每位學生在每個團隊分開累積，滿 NT$500 才匯款；同一位學生參加兩個團隊，會分成兩張卡片、兩筆匯款。");
+    expect(html).not.toContain("每位學生累積滿");
+    expect(html).toMatch(/可匯款筆數<\/p><p[^>]*>1</u);
     expect(cardOf(html, "C")).toContain("拒付處理中");
     expect(cardOf(html, "C")).toContain("之後要扣的退款 NT$100");
     for (const label of ["B", "C", "D"]) expect(cardOf(html, label)).not.toContain("記錄已匯款");

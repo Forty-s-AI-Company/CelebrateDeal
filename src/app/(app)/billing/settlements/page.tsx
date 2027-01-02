@@ -78,7 +78,7 @@ export default async function BillingSettlementsPage() {
       ) : (
         <div className="grid gap-4">
           {settlements.map((settlement) => (
-            <Card key={settlement.id} className="grid gap-4">
+            <Card key={settlement.id} id={`settlement-${settlement.monthKey}`} className="grid scroll-mt-24 gap-4">
               <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">

@@ -66,7 +66,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     await share(t, { day: "2026-07-10", amountCents: 90_000, membershipId: t.teacher.id, role: "content_owner" });
     await expect(earnings(t, {}, t.teacher.vendorMemberId)).resolves.toEqual({
       totals: { pendingConfirmationCents: 0, payableCents: 0, accumulatingCents: 0, disputeHeldCents: 0, paidByMerchantCents: 0, paidCents: 0, lifetimeCents: 0 },
-      minimumPayoutCents: 50_000, items: [], page: 1, pageSize: 20, itemCount: 0, pageCount: 1,
+      minimumPayoutCents: 50_000, accumulation: { unpaidTeamCount: 0, waitingTeamCount: 0, waitingCents: 0, owedBackCents: 0, heldByRefund: false }, items: [], page: 1, pageSize: 20, itemCount: 0, pageCount: 1,
     });
   });
 
@@ -89,7 +89,7 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     expect(result.totals.lifetimeCents).toBe(await ledgerTotal(t));
     expect(statuses(result)).toEqual(["pending_confirmation", "pending_confirmation", "payable", "paid"]);
     expect(result.items[3]).toEqual({
-      allocationId: expect.any(String), occurredAt: new Date("2026-06-10T04:00:00.000Z"), courseName: "合成課程", priceCents: 1_000_000, shareBps: 700,
+      allocationId: expect.any(String), occurredAt: new Date("2026-06-10T04:00:00.000Z"), courseName: "合成課程", teamName: "合成團隊", priceCents: 1_000_000, shareBps: 700,
       amountCents: 70_000, refundedCents: 7_000, currency: "TWD", status: "paid",
     });
     expect(JSON.stringify(result)).not.toMatch(/buyer|example\.test|A2206-/u);
@@ -102,13 +102,17 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     await payout(below, JULY, 49_999);
     const belowResult = await earnings(below);
     expect(belowResult.totals).toMatchObject({ payableCents: 0, accumulatingCents: 49_999 });
+    expect(belowResult.accumulation).toEqual({ unpaidTeamCount: 1, waitingTeamCount: 1, waitingCents: 49_999, owedBackCents: 0, heldByRefund: false });
     expect(statuses(belowResult)).toEqual(["accumulating"]);
 
     const refunded = await createCourseTenant(db, {});
     await share(refunded, { day: "2026-07-10", amountCents: 50_000, entries: [{ entryType: "refund", amountCents: -1, month: AUGUST }] });
     await lockedMonth(refunded, JULY);
     await payout(refunded, JULY, 50_000);
-    await expect(earnings(refunded)).resolves.toMatchObject({ totals: { payableCents: 0, accumulatingCents: 50_000, disputeHeldCents: 0, pendingConfirmationCents: -1, lifetimeCents: 49_999 } });
+    await expect(earnings(refunded)).resolves.toMatchObject({
+      totals: { payableCents: 0, accumulatingCents: 50_000, disputeHeldCents: 0, pendingConfirmationCents: -1, lifetimeCents: 49_999 },
+      accumulation: { unpaidTeamCount: 1, waitingTeamCount: 1, waitingCents: 50_000, owedBackCents: 0, heldByRefund: true },
+    });
 
     const disputed = await createCourseTenant(db, {});
     const opened: Entry = { entryType: "dispute_opened", amountCents: 0, disputeCaseId: "case-1" };
@@ -143,6 +147,67 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     expect(statuses(result)).toEqual(["refunded", "void", "paid_by_merchant"]);
   });
 
+  describe("teams of one member, each against the minimum on its own (A23)", () => {
+    async function withSecondTeam() {
+      const t = await createCourseTenant(db, {});
+      const secondTeam = await db.salesTeam.create({ data: { vendorId: t.vendor.id, name: "合成第二團隊", slug: `a23-second-${randomUUID()}` } });
+      const second = await db.teamMembership.create({ data: { vendorId: t.vendor.id, teamId: secondTeam.id, vendorMemberId: t.student.vendorMemberId } });
+      await lockedMonth(t, JULY);
+      return { t, second: second.id };
+    }
+
+    it("one team payable and one accumulating", async () => {
+      const { t, second } = await withSecondTeam();
+      await share(t, { day: "2026-07-10", amountCents: 60_000 });
+      await share(t, { day: "2026-07-11", amountCents: 20_000, membershipId: second });
+      await payout(t, JULY, 60_000);
+      await payout(t, JULY, 20_000, { membershipId: second });
+      const result = await earnings(t);
+      // NT$800 in all, but the second team's NT$200 waits for that team's own NT$500.
+      expect(result.totals).toMatchObject({ payableCents: 60_000, accumulatingCents: 20_000, lifetimeCents: 80_000 });
+      expect(result.accumulation).toEqual({ unpaidTeamCount: 2, waitingTeamCount: 1, waitingCents: 20_000, owedBackCents: 0, heldByRefund: false });
+      expect(statuses(result)).toEqual(["accumulating", "payable"]);
+    });
+
+    it("two teams both under the minimum, together over it", async () => {
+      const { t, second } = await withSecondTeam();
+      await share(t, { day: "2026-07-10", amountCents: 30_000 });
+      await share(t, { day: "2026-07-11", amountCents: 30_000, membershipId: second });
+      await payout(t, JULY, 30_000);
+      await payout(t, JULY, 30_000, { membershipId: second });
+      const result = await earnings(t);
+      expect(result.totals).toMatchObject({ payableCents: 0, accumulatingCents: 60_000 });
+      // Nothing was refunded: both simply wait.
+      expect(result.accumulation).toEqual({ unpaidTeamCount: 2, waitingTeamCount: 2, waitingCents: 60_000, owedBackCents: 0, heldByRefund: false });
+    });
+
+    it("one team owes money back while the other waits", async () => {
+      const { t, second } = await withSecondTeam();
+      // A locked month can be negative: refunds of older sales booked into it.
+      await share(t, { day: "2026-06-10", amountCents: 60_000, entries: [{ entryType: "refund", amountCents: -60_000, month: JULY }] });
+      await share(t, { day: "2026-07-11", amountCents: 20_000, membershipId: second });
+      await lockedMonth(t, JUNE);
+      await payout(t, JUNE, 60_000, { status: "paid" });
+      await payout(t, JULY, -60_000);
+      await payout(t, JULY, 20_000, { membershipId: second });
+      const result = await earnings(t);
+      expect(result.totals).toMatchObject({ payableCents: 0, accumulatingCents: -40_000 });
+      // The first team still takes back all of its NT$600, not the NT$400 of the total.
+      expect(result.accumulation).toEqual({ unpaidTeamCount: 2, waitingTeamCount: 1, waitingCents: 20_000, owedBackCents: 60_000, heldByRefund: false });
+    });
+
+    it("a team over the minimum held back by a refund that is not locked yet", async () => {
+      const { t, second } = await withSecondTeam();
+      await share(t, { day: "2026-07-10", amountCents: 60_000 });
+      await share(t, { day: "2026-07-11", amountCents: 60_000, membershipId: second, entries: [{ entryType: "refund", amountCents: -20_000, month: AUGUST }] });
+      await payout(t, JULY, 60_000);
+      await payout(t, JULY, 60_000, { membershipId: second });
+      const result = await earnings(t);
+      expect(result.totals).toMatchObject({ payableCents: 60_000, accumulatingCents: 60_000, pendingConfirmationCents: -20_000 });
+      expect(result.accumulation).toEqual({ unpaidTeamCount: 2, waitingTeamCount: 1, waitingCents: 60_000, owedBackCents: 0, heldByRefund: true });
+    });
+  });
+
   it("covers all of the member's memberships and nobody else, page by page", async () => {
     const t = await createCourseTenant(db, {}), other = await createCourseTenant(db, {});
     const secondTeam = await db.salesTeam.create({ data: { vendorId: t.vendor.id, name: "合成第二團隊", slug: `a2206-second-${randomUUID()}` } });
@@ -158,6 +223,8 @@ describe("a member's course earnings (A22-06)", { timeout: 60_000 }, () => {
     const last = await earnings(t, { page: 99, pageSize: 2 });
     expect(last).toMatchObject({ page: 2, totals: { pendingConfirmationCents: 30_000 } });
     expect([...first.items, ...last.items].map((item) => item.occurredAt.toISOString().slice(0, 10))).toEqual(["2026-07-03", "2026-07-02", "2026-07-01"]);
+    // Each sale names the member's own team, also one they have left.
+    expect([...first.items, ...last.items].map((item) => item.teamName)).toEqual(["合成團隊", "合成第二團隊", "合成團隊"]);
     // A member id of another merchant finds nothing under this merchant.
     await expect(readCourseEarnings(db, { vendorId: other.vendor.id, vendorMemberId: t.student.vendorMemberId })).resolves.toMatchObject({ itemCount: 0, totals: { lifetimeCents: 0 } });
     await expect(earnings(t, { page: Number.NaN, pageSize: -1 })).resolves.toMatchObject({ page: 1, pageSize: 20 });

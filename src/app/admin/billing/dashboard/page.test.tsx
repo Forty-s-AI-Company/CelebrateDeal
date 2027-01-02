@@ -96,6 +96,12 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).toContain('href="/admin/billing/affiliate-commissions"');
     expect(html).toContain("查看全部佣金");
     expect(html).toContain("event-1");
+    // No database codes on screen: the provider, the event type and the audit target read as Chinese.
+    expect(html).toContain(">統一金流 PAYUNi</td>");
+    expect(html).toContain(">其他（payment.succeeded）</p>");
+    expect(html).toContain("付款交易 · transaction-1");
+    expect(html).not.toContain(">payuni<");
+    expect(html).not.toContain("PaymentTransaction ·");
     expect(html).toContain(">重試</button>");
     expect(html).toContain("正在重新處理系統通知");
     expect(html).toContain("refund");
@@ -182,6 +188,27 @@ describe("/admin/billing/dashboard route", () => {
     expect(html).not.toContain('data-testid="billing-refund-transaction-pending"');
     expect(html).toContain('data-testid="billing-refund-unavailable-transaction-refunded"');
     expect(html).not.toContain('data-testid="billing-refund-transaction-refunded"');
+  });
+});
+
+describe("/admin/billing/dashboard plain-language records", () => {
+  it("names a payment notice, its result and its audit record in Chinese (A23)", async () => {
+    mocks.findMany.mockReset()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "webhook-2", provider: "payuni", eventId: "event-2", eventType: "paid", status: "processed", errorMessage: null, nextRetryAt: null, createdAt: new Date("2026-08-01T00:00:00.000Z"), vendor: null }])
+      .mockResolvedValueOnce([{ id: "audit-2", action: "payment_webhook_paid", targetType: "WebhookEvent", targetId: "webhook-2", actorLabel: "system", createdAt: new Date("2026-08-01T00:00:00.000Z") }]);
+
+    const html = renderToStaticMarkup(await AdminBillingDashboardPage({ searchParams: Promise.resolve({}) }));
+
+    expect(html).toContain(">統一金流 PAYUNi</td>");
+    expect(html).toContain(">已付款</p>");
+    expect(html).toContain(">已處理</span>");
+    expect(html).toContain("付款通知：已付款");
+    expect(html).toContain("付款通知 · webhook-2 · 系統");
+    for (const code of ["WebhookEvent", ">payuni<", ">paid<", ">processed<"]) expect(html, code).not.toContain(code);
   });
 });
 
