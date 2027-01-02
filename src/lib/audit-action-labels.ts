@@ -190,6 +190,33 @@ export function auditActionOptions(): Array<{ value: string; label: string }> {
     .sort((a, b) => a.label.localeCompare(b.label, "zh-Hant"));
 }
 
+/** Plain-language names for audit `targetType` values (the kind of record an action touched). */
+const AUDIT_TARGET_TYPE_LABELS: Readonly<Record<string, string>> = {
+  AffiliateCommission: "聯盟佣金", AffiliatePayeeProfile: "推廣夥伴收款資料", AffiliatePayout: "聯盟出款",
+  AuditLog: "稽核紀錄", Auth: "登入", AutomationRule: "自動化規則", AutomationRuleStep: "自動化步驟",
+  Blacklist: "封鎖名單", CommerceOrderExport: "訂單匯出", CoursePayout: "課程分潤", CustomerExport: "學員匯出",
+  DiscountCode: "折扣碼", ElectronicInvoiceExport: "電子發票匯出", EmailDelivery: "信件寄送", EmailSequence: "追銷序列",
+  InteractionRole: "互動角色", InteractionScript: "互動腳本", InventoryHoldBacklog: "保留庫存", Invoice: "帳單",
+  InvoiceExport: "帳單匯出", LandingPage: "一頁式網站", LandingPageTemplate: "網站範本", LineOfficialAccount: "LINE 官方帳號",
+  Live: "直播間", LiveChatMessage: "直播留言", LiveInteractionRun: "直播互動", LiveQuestion: "觀眾提問",
+  MerchantRegistrationInvite: "商家邀請", MessageTemplate: "訊息模板", PartnerLiveShare: "直播分享",
+  PasswordResetToken: "重設密碼申請", PaymentAccount: "金流帳戶", PaymentMethodReference: "付款方式",
+  PaymentMethodSetupResult: "付款方式綁定結果", PaymentTransaction: "付款交易", PaymentWebhookResult: "付款通知結果",
+  PayoutBatch: "出款批次", PayoutItem: "出款項目", PlatformReferralAttribution: "推薦歸因", PlatformReferralCode: "推薦碼",
+  PlatformReferralNegotiatedTerms: "推薦個別約定", PlatformReferralPayout: "平台推薦出款",
+  PlatformReferralPayoutBatch: "平台推薦出款批次", PlatformReferralVendorStop: "停止推薦佣金", Product: "商品",
+  RefundRecord: "退款紀錄", RegistrationForm: "報名表單", SalesTeam: "銷售團隊", Settlement: "月結",
+  StagingFirstSuccessCleanup: "測試環境清理", StreamUsageReconciliation: "影片用量對帳", TeamMembership: "團隊成員",
+  User: "使用者帳號", UserMfaFactor: "兩步驟驗證", UserPolicyConsent: "政策同意紀錄", UserRecoveryCode: "備用碼",
+  UserSession: "登入裝置", Vendor: "商家", VendorMember: "商家成員", VendorMemberInvitation: "成員邀請",
+  VendorSubscription: "訂閱方案", Video: "影片", WebhookEvent: "付款通知", vendor: "商家",
+};
+
+/** Unmapped types keep the code inside 其他（…）so it can still be reported. */
+export function auditTargetTypeLabel(targetType: string): string {
+  return (Object.hasOwn(AUDIT_TARGET_TYPE_LABELS, targetType) ? AUDIT_TARGET_TYPE_LABELS[targetType] : undefined) ?? `其他（${targetType}）`;
+}
+
 const ACTOR_LABELS: Readonly<Record<string, string>> = {
   owner: "商家負責人",
   admin: "商家管理員",

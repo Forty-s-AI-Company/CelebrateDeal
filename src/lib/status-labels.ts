@@ -17,6 +17,12 @@ export const STATUS_LABELS = {
     pass: "通過", warning: "需留意", fail: "未通過", error: "錯誤", not_checked: "未檢查",
     matched: "相符", mismatch: "不符", resolved: "已解決",
   },
+  // 系統通知的事件類型（WebhookEvent.eventType）
+  webhookEventType: {
+    paid: "已付款", failed: "付款失敗", refunded: "已退款", partially_refunded: "部分退款",
+    dispute_opened: "付款爭議處理中", dispute_released: "付款爭議已解除", dispute_lost: "付款爭議敗訴",
+    payment_method_setup_verified: "付款方式綁定完成", manual_reconciliation: "人工對帳",
+  },
   // 影片服務對帳的人工決策（StreamUsageReconciliationResolution）
   streamResolution: { ACCEPT_INTERNAL: "採用系統帳目", ACCEPT_PROVIDER: "採用影片服務數據", ESCALATED: "轉交進一步處理" },
   // 佣金（AffiliateCommissionStatus）
