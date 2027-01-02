@@ -410,6 +410,41 @@ describe("payment webhook processing", () => {
     });
   });
 
+  it("keeps the legacy commission when a later paid event changes the payment net (A23 MINOR-1)", async () => {
+    const suffix = `${Date.now()}-net-change-commission`;
+    const { db, vendor, affiliate } = await createFixture(suffix);
+    const orderNumber = `ORDER-NET-CHANGE-${suffix}`;
+    const transaction = await createCheckoutTransaction({ vendorId: vendor.id, orderNumber, grossAmountCents: 100000, referralCode: affiliate.code });
+    const paid = (eventId: string, fees: Record<string, number> = {}) => processPaymentWebhook(PaymentWebhookPayload.parse({
+      provider: "demo", eventId: `${eventId}-${suffix}`, eventType: "paid", vendorSlug: vendor.slug, orderNumber, grossAmountCents: 100000, ...fees,
+    }));
+    const commissionSnapshot = {
+      affiliateId: affiliate.id, orderAmountCents: 100000, commissionBaseAmountCents: 100000,
+      netReferenceAmountCents: 100000, commissionRateBps: 800, commissionAmountCents: 8000, status: "pending",
+    };
+
+    // 1. No fees reported: the net stays the gross and the commission snapshots it.
+    await paid("evt-net-change-plain");
+    const [commission] = await db.affiliateCommission.findMany({ where: { vendorId: vendor.id, sourceId: transaction.id } });
+    expect(commission).toMatchObject(commissionSnapshot);
+
+    // 2. Only a fee reported: the payment net is re-derived, the commission is not touched.
+    await paid("evt-net-change-fee", { gatewayFeeCents: 2800 });
+    await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: transaction.id } }))
+      .resolves.toMatchObject({ status: "paid", gatewayFeeCents: 2800, netAmountCents: 97200 });
+
+    // 3. Fee and net reported: the provider net wins, the commission is still not touched.
+    await paid("evt-net-change-fee-net", { gatewayFeeCents: 2500, netAmountCents: 97500 });
+    await expect(db.paymentTransaction.findUniqueOrThrow({ where: { id: transaction.id } }))
+      .resolves.toMatchObject({ gatewayFeeCents: 2500, netAmountCents: 97500 });
+
+    const commissions = await db.affiliateCommission.findMany({ where: { vendorId: vendor.id, sourceId: transaction.id } });
+    expect(commissions).toHaveLength(1);
+    expect(commissions[0]).toMatchObject({ ...commissionSnapshot, id: commission!.id });
+    await expect(db.affiliateCommissionLedgerEntry.findMany({ where: { affiliateCommissionId: commission!.id } }))
+      .resolves.toEqual([expect.objectContaining({ entryType: "accrual", amountCents: 8000 })]);
+  });
+
   it("reconciles an invoice payment through paid, partial-refund, and full-refund webhooks", async () => {
     const suffix = `${Date.now()}-invoice-payment-lifecycle`;
     const { db, vendor } = await createFixture(suffix);

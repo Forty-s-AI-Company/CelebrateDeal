@@ -460,7 +460,11 @@ async function upsertAffiliateCommission(
     orderAmountCents: grossAmountCents,
     commissionAmountCents: calculatedCommissionCents,
   });
-  const immutableData = {
+  // The commission is computed from the gross amount only. The provider-net
+  // reference is display-only (payment-net-reference.ts) and may change after
+  // creation (a later paid event re-deriving the net, a refund lowering it),
+  // so it is written once and never part of the identity check (A23 MINOR-1).
+  const commissionIdentity = {
     affiliateId: affiliate.id,
     sourceType,
     sourceId: transactionId,
@@ -468,10 +472,10 @@ async function upsertAffiliateCommission(
     orderNumber: payload.orderNumber,
     orderAmountCents: grossAmountCents,
     commissionBaseAmountCents: grossAmountCents,
-    netReferenceAmountCents,
     commissionRateBps,
     commissionAmountCents: calculatedCommissionCents,
   };
+  const immutableData = { ...commissionIdentity, netReferenceAmountCents };
   const uniqueCommission = {
     vendorId,
     deduplicationKey,
@@ -481,8 +485,8 @@ async function upsertAffiliateCommission(
   });
 
   if (existing) {
-    for (const [field, value] of Object.entries(immutableData)) {
-      if (existing[field as keyof typeof immutableData] !== value) {
+    for (const [field, value] of Object.entries(commissionIdentity)) {
+      if (existing[field as keyof typeof commissionIdentity] !== value) {
         throw new Error(`相同佣金去重鍵的不可變身分不一致：${field}`);
       }
     }
@@ -507,8 +511,8 @@ async function upsertAffiliateCommission(
     // rewritten by a duplicate webhook.
     update: {},
   });
-  for (const [field, value] of Object.entries(immutableData)) {
-    if (saved[field as keyof typeof immutableData] !== value) {
+  for (const [field, value] of Object.entries(commissionIdentity)) {
+    if (saved[field as keyof typeof commissionIdentity] !== value) {
       throw new Error(`相同佣金去重鍵的不可變身分不一致：${field}`);
     }
   }
