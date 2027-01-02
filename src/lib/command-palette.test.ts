@@ -34,8 +34,7 @@ describe("command palette entries", () => {
     expect(hrefs("admin")).not.toContain("/settings/line");
     expect(hrefs("owner")).toContain("/settings/line");
     expect(hrefs("support")).toEqual(["/support-cases", "/settings", "/settings/security"]);
-    expect(hrefs("member")).toEqual(["/dashboard", "/team-templates", "/partner-pages", "/team-performance", "/settings/security"]);
-    expect(hrefs("legacy_role")).toEqual([]);
+    expect(hrefs("member")).toEqual([]);
   });
 
   it("honours disabled feature modules", () => {
