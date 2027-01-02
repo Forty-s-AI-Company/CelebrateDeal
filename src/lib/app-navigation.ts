@@ -182,7 +182,8 @@ function filterGroups(groups: NavGroup[], keep: (item: NavItem) => boolean): Nav
 /**
  * Role + feature filter shared by the sidebar, the mobile drawer and the
  * settings hub. Support sees only its case queue and personal security.
- * Unknown / legacy roles see nothing. This only filters navigation; every
+ * Unknown / legacy roles see nothing here (`member` gets its own sidebar list
+ * below; the 設定 hub stays closed to it). This only filters navigation; every
  * page keeps its own server-side guard.
  */
 function backofficeItemVisible(item: NavItem, memberRole: string | null, enabledModules?: readonly GatedFeature[]) {
@@ -209,6 +210,20 @@ export function settingsHubForRole(
 }
 
 /**
+ * The `member` role (course students and other team members) opens the pages
+ * that check no role: the overview, the team pages (authorized by the member's
+ * own team membership) and personal security. The 設定 hub itself redirects this
+ * role, so security is linked directly instead of through it.
+ */
+function memberNavigation(enabledModules?: readonly GatedFeature[]): NavGroup[] {
+  return [
+    ...filterGroups(operationalGroups, (item) => !item.managerOnly && !item.financeOnly && !item.ownerOnly && !item.adminOnly
+      && (!item.feature || !enabledModules || hasVendorFeature(enabledModules, item.feature))),
+    ...filterGroups(settingsGroups, (item) => item.href === SECURITY_SETTINGS_PATH),
+  ];
+}
+
+/**
  * `hasPartnerPortal` is true only when the current member holds a valid
  * AffiliatePortalAccess grant in the current vendor (see the protected
  * layout). A partner sees nothing but the portal; partners never reach the
@@ -222,7 +237,9 @@ export function navigationForRole(
 ): NavGroup[] {
   if (isPlatformAdmin) return filterGroups([platformGroup], (item) => Boolean(item.adminOnly));
   if (isVendorPartnerRole(memberRole)) return [partnerPortalGroup];
-  const groups = filterGroups(operationalGroups, (item) => backofficeItemVisible(item, memberRole, enabledModules));
+  const groups = memberRole === "member"
+    ? memberNavigation(enabledModules)
+    : filterGroups(operationalGroups, (item) => backofficeItemVisible(item, memberRole, enabledModules));
   // The whole settings area collapses into one entry, shown only when the
   // hub has at least one page this member can open.
   if (settingsHubForRole(memberRole, false, enabledModules).length > 0) {

@@ -116,8 +116,21 @@ describe("AppShell role navigation", () => {
   });
 
   it("defaults unknown member roles to no navigation", () => {
-    expect(linksFor("member")).toEqual([]);
+    expect(linksFor("legacy_role")).toEqual([]);
     expect(linksFor(null)).toEqual([]);
+  });
+
+  it("lists for a member only the pages that role can already open (A23)", () => {
+    expect(linksFor("member")).toEqual(["/dashboard", "/team-templates", "/partner-pages", "/team-performance", "/settings/security"]);
+    // Disabled modules drop their pages, as for every other role.
+    expect(linksFor("member", false, [])).toEqual(["/dashboard", "/settings/security"]);
+    // The settings hub redirects this role, so it is neither listed nor linked.
+    expect(settingsHubForRole("member")).toEqual([]);
+    const html = renderShell({ memberRole: "member" });
+    expect(html).toContain('href="/settings/security"');
+    expect(html).toContain('href="/partner-pages"');
+    expect(html).not.toContain('href="/settings"');
+    expect(html).not.toContain('href="/billing');
   });
 
   it.each(["owner", "admin"])("shows operational tools to a vendor %s without platform routes", (role) => {
@@ -307,8 +320,10 @@ describe("AppShell partner portal entry", () => {
 
   it("adds only the portal for a legacy role with a grant, and nothing without a member or for the platform administrator", () => {
     // Legacy roles keep their (empty) back-office navigation; the grant adds just the portal.
-    expect(portalLinks("member", false)).toEqual([]);
-    expect(portalLinks("member", true)).toEqual(["/affiliate-portal"]);
+    expect(portalLinks("legacy_role", false)).toEqual([]);
+    expect(portalLinks("legacy_role", true)).toEqual(["/affiliate-portal"]);
+    // A member keeps its own pages and gets the portal after them.
+    expect(portalLinks("member", true)).toEqual(["/dashboard", "/team-templates", "/partner-pages", "/team-performance", "/settings/security", "/affiliate-portal"]);
     expect(portalLinks(null, true)).toEqual([]);
     expect(portalLinks(null, true, true)).not.toContain("/affiliate-portal");
   });
