@@ -90,6 +90,76 @@ describe("PayUni contract-rate gateway fee (F-040, D-30 pending accountant)", ()
     })).toMatchObject({ gatewayFeeCents: 0, netAmountCents: 9_700, feeMetadata: { feeSource: "provider" } });
   });
 
+  describe("provider fee without a provider net (NIT-4)", () => {
+    // Checkout stores netAmountCents = gross; that value is not a net after fees.
+    const checkoutStored = { gatewayFeeCents: 0, platformFeeCents: 0, netAmountCents: 10_000, metadata: {} };
+
+    it.each(["demo", "payuni", "ecpay-like"])("derives the net from a reported fee for %s", (provider) => {
+      expect(resolveWebhookPaymentAmounts({
+        provider, eventType: "paid", grossAmountCents: 10_000, reported: { gatewayFeeCents: 280 }, stored: checkoutStored, policy,
+      })).toEqual({ gatewayFeeCents: 280, platformFeeCents: 0, netAmountCents: 9_720, feeMetadata: { feeSource: "provider" } });
+    });
+
+    it("also subtracts a reported or stored platform fee, and never goes below zero", () => {
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "paid", grossAmountCents: 10_000, reported: { gatewayFeeCents: 280, platformFeeCents: 500 },
+        stored: checkoutStored, policy,
+      })).toMatchObject({ gatewayFeeCents: 280, platformFeeCents: 500, netAmountCents: 9_220 });
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "paid", grossAmountCents: 10_000, reported: { gatewayFeeCents: 280 },
+        stored: { ...checkoutStored, platformFeeCents: 200 }, policy,
+      })).toMatchObject({ platformFeeCents: 200, netAmountCents: 9_520 });
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "paid", grossAmountCents: 100, reported: { gatewayFeeCents: 500 }, stored: null, policy,
+      })).toMatchObject({ gatewayFeeCents: 500, netAmountCents: 0 });
+    });
+
+    it("derives the net when there is no stored transaction", () => {
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "paid", grossAmountCents: 10_000, reported: { gatewayFeeCents: 300 }, stored: null, policy,
+      })).toMatchObject({ gatewayFeeCents: 300, netAmountCents: 9_700, feeMetadata: { feeSource: "provider" } });
+    });
+
+    it("replaces a stored contract-rate fee and net with the reported fee and the derived net", () => {
+      expect(resolveWebhookPaymentAmounts({
+        provider: "payuni", eventType: "paid", grossAmountCents: 120_000, currency: "TWD", reported: { gatewayFeeCents: 3_000 },
+        stored: { gatewayFeeCents: 3_500, platformFeeCents: 0, netAmountCents: 116_500, metadata: { feeSource: "contract_rate" } }, policy,
+      })).toEqual({ gatewayFeeCents: 3_000, platformFeeCents: 0, netAmountCents: 117_000, feeMetadata: { feeSource: "provider" } });
+    });
+
+    it("uses the provider net when both fee and net are reported, even if they disagree with the gross", () => {
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "paid", grossAmountCents: 10_000, reported: { gatewayFeeCents: 280, netAmountCents: 9_700 },
+        stored: checkoutStored, policy,
+      })).toEqual({ gatewayFeeCents: 280, platformFeeCents: 0, netAmountCents: 9_700, feeMetadata: { feeSource: "provider" } });
+    });
+
+    it("keeps the stored net for a non-PayUni paid event that reports neither fee nor net", () => {
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "paid", grossAmountCents: 10_000, reported: { gatewayFeeCents: 0 }, stored: checkoutStored, policy,
+      })).toEqual({ gatewayFeeCents: 0, platformFeeCents: 0, netAmountCents: 10_000, feeMetadata: null });
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "paid", grossAmountCents: 10_000, reported: {}, stored: null, policy,
+      })).toEqual({ gatewayFeeCents: 0, platformFeeCents: 0, netAmountCents: 10_000, feeMetadata: null });
+    });
+
+    it("keeps a stored contract-rate fee when a later paid event reports no fee", () => {
+      const stored = { gatewayFeeCents: 3_500, platformFeeCents: 0, netAmountCents: 116_500, metadata: { feeSource: "contract_rate" } };
+      for (const reported of [{}, { gatewayFeeCents: 0 }]) {
+        expect(resolveWebhookPaymentAmounts({
+          provider: "payuni", eventType: "paid", grossAmountCents: 120_000, currency: "TWD", reported, stored, policy,
+        })).toEqual({ gatewayFeeCents: 3_500, platformFeeCents: 0, netAmountCents: 116_500, feeMetadata: null });
+      }
+    });
+
+    it("keeps the stored net on non-paid events even if they carry a fee", () => {
+      const stored = { gatewayFeeCents: 280, platformFeeCents: 0, netAmountCents: 9_720 };
+      expect(resolveWebhookPaymentAmounts({
+        provider: "demo", eventType: "refunded", grossAmountCents: 10_000, reported: { gatewayFeeCents: 999 }, stored, policy,
+      })).toEqual({ ...stored, feeMetadata: null });
+    });
+  });
+
   it("keeps non-paid events and other providers unchanged", () => {
     const stored = { gatewayFeeCents: 300, platformFeeCents: 0, netAmountCents: 9_700 };
     expect(resolveWebhookPaymentAmounts({ provider: "payuni", eventType: "refunded", grossAmountCents: 10_000, reported: {}, stored, policy }))

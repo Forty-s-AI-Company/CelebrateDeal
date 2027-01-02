@@ -19,10 +19,12 @@
  * unit and direction are all pending the accountant's confirmation (D-30);
  * change rate and tax through the environment, not code.
  *
- * Precedence (PR #455 review m-1): a fee the provider reports always wins.
- * The contract rate is written only by the first paid event that finds no
- * stored fee source; later paid events without fees (notify resend, admin
- * retry, a changed env rate) keep the stored fee and net amount. The stored
+ * Precedence (PR #455 review m-1): a fee the provider reports always wins;
+ * when it reports a fee but no net amount, the net is gross − gateway fee −
+ * platform fee, never the checkout-time net (= gross). The contract rate is
+ * written only by the first paid event that finds no stored fee source;
+ * later paid events without fees (notify resend, admin retry, a changed env
+ * rate) keep the stored fee and net amount. The stored
  * metadata records which source produced the numbers (`feeSource`).
  */
 export const DEFAULT_PAYUNI_CREDIT_FEE_BPS = 280;
@@ -132,10 +134,15 @@ export function resolveWebhookPaymentAmounts(input: {
   }
 
   const gatewayFeeCents = reported.gatewayFeeCents || stored?.gatewayFeeCents || 0;
+  // NIT-4: a reported fee without a reported net must not keep the stored net,
+  // which checkout set to the gross amount; the net is derived from the fees.
+  const providerFeeWithoutNet = reported.netAmountCents === undefined && (reported.gatewayFeeCents ?? 0) > 0;
   return {
     gatewayFeeCents,
     platformFeeCents,
-    netAmountCents: reported.netAmountCents ?? stored?.netAmountCents ?? derivedNet(gatewayFeeCents, platformFeeCents),
+    netAmountCents: reported.netAmountCents
+      ?? (providerFeeWithoutNet ? undefined : stored?.netAmountCents)
+      ?? derivedNet(gatewayFeeCents, platformFeeCents),
     feeMetadata: providerReported ? { feeSource: "provider" as GatewayFeeSource } : null,
   };
 }
