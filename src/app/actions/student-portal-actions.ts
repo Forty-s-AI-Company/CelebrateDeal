@@ -11,7 +11,8 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getCanonicalAppUrl } from "@/lib/app-url";
 import { getDb } from "@/lib/db";
-import { assertPreSessionFormSecurity, hasStaleFormToken } from "@/lib/pre-session-form-security";
+import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
+import { StudentPortalSlugInput } from "@/lib/student-portal-slug";
 import { studentPortalLogoutConfirmPath } from "@/lib/logout-confirm";
 import { paymentReturnOutcome } from "@/lib/payment-return-outcome";
 import { protectEmailDeliveryPayload } from "@/lib/email-delivery-pii";
@@ -29,7 +30,7 @@ import {
 } from "@/lib/student-portal-auth";
 
 const EmailInput = z.string().trim().toLowerCase().email().max(254);
-const SlugInput = z.string().trim().min(1).max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u);
+const SlugInput = StudentPortalSlugInput;
 
 function value(formData: FormData, key: string) {
   const entry = formData.get(key);
@@ -127,9 +128,11 @@ export async function logoutStudentPortalAction(formData: FormData) {
   const vendorSlug = SlugInput.safeParse(value(formData, "vendorSlug"));
   // A stale token never signs the learner out; the portal's confirmation page
   // issues a fresh token and asks once more (follow-up review MINOR-1).
-  if (await hasStaleFormToken(formData, "/portal/[vendorSlug]/logout")) {
-    redirect(vendorSlug.success ? studentPortalLogoutConfirmPath(vendorSlug.data) : "/portal");
-  }
+  await assertPreSessionFormSecurity(
+    formData,
+    vendorSlug.success ? studentPortalLogoutConfirmPath(vendorSlug.data) : "/portal",
+    "/portal/[vendorSlug]/logout",
+  );
   await clearStudentPortalSessionCookie();
   redirect(vendorSlug.success ? `/portal/${encodeURIComponent(vendorSlug.data)}/login` : "/portal");
 }

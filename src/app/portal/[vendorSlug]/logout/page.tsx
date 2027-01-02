@@ -5,13 +5,12 @@ import { logoutStudentPortalAction } from "@/app/actions/student-portal-actions"
 import { CsrfField } from "@/components/csrf-field";
 import { FormSubmitButton } from "@/components/form-submit-button";
 import { STUDENT_PORTAL_SESSION_COOKIE } from "@/lib/student-portal-auth";
+import { StudentPortalSlugInput } from "@/lib/student-portal-slug";
 import { resolveStudentPortalLocale } from "@/lib/student-portal-locale";
 import { portalText } from "@/lib/student-portal-translations";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { robots: { index: false, follow: false } };
-
-const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 
 /**
  * Follow-up review MINOR-1: a learner whose sign-out token expired lands here
@@ -20,8 +19,10 @@ const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
  * learner-portal session cookie. The slug is only echoed back, format-checked.
  */
 export default async function StudentPortalLogoutConfirmPage({ params }: { params: Promise<{ vendorSlug: string }> }) {
-  const { vendorSlug } = await params;
-  if (vendorSlug.length > 120 || !SLUG.test(vendorSlug)) notFound();
+  // The same slug rule as logoutStudentPortalAction, which redirects here.
+  const slug = StudentPortalSlugInput.safeParse((await params).vendorSlug);
+  if (!slug.success) notFound();
+  const vendorSlug = slug.data;
   const locale = await resolveStudentPortalLocale();
   const t = (text: string) => portalText(locale, text);
   const signedIn = Boolean((await cookies()).get(STUDENT_PORTAL_SESSION_COOKIE)?.value);

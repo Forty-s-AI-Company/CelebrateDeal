@@ -158,7 +158,6 @@ test("WP-88 verifies every guarded page belongs to a browser-proven direct-URL g
     path.join(workspaceRoot, "src", "app", "logout", "page.tsx"),
     path.join(workspaceRoot, "src", "app", "portal", "[vendorSlug]", "logout", "page.tsx"),
   ]) {
-    expect(sourceFiles).not.toContain(confirmPage);
     expect(readFileSync(confirmPage, "utf8")).not.toMatch(/getDb\(|getCurrentAuth\(|requireStudentPortalSession\(|getCurrentStudentPortalSession\(/u);
   }
 

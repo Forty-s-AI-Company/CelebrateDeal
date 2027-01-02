@@ -28,7 +28,7 @@ import {
   verifyTotpCode,
 } from "@/lib/mfa";
 import { reencryptLegacyMfaSecret } from "@/lib/mfa-secret-rotation";
-import { assertPreSessionFormSecurity, hasStaleFormToken } from "@/lib/pre-session-form-security";
+import { assertPreSessionFormSecurity } from "@/lib/pre-session-form-security";
 import { LOGOUT_CONFIRM_PATH } from "@/lib/logout-confirm";
 import { captureOperationalError } from "@/lib/monitoring";
 import { hashPasswordAsync, verifyPasswordAsync } from "@/lib/password";
@@ -202,7 +202,7 @@ export async function logoutAction(formData: FormData) {
   // its token can outlive 2 hours (follow-up review MINOR-1). A stale token
   // never signs anyone out (that would make forced-logout CSRF trivial): the
   // visitor confirms once more on a page that issues a fresh token.
-  if (await hasStaleFormToken(formData, LOGOUT_CONFIRM_PATH)) redirect(LOGOUT_CONFIRM_PATH);
+  await assertPreSessionFormSecurity(formData, LOGOUT_CONFIRM_PATH);
   await revokeCurrentSession();
   const cookieStore = await cookies();
   clearSessionCookies(cookieStore);
