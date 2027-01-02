@@ -127,11 +127,17 @@ describe("/billing/course-payouts", () => {
     expect(html).toContain('查看帳目<span class="sr-only">：2026-07 課程推廣者 F</span>');
   });
 
-  it("keeps a teacher's row of a merchant-collected month on the merchant settlement, not waiting on the platform (A23)", async () => {
+  it("says the merchant already collected a teacher's month it took itself, month by month (A23)", async () => {
     mocks.payoutFindMany.mockResolvedValue([teacher]);
     const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
-    expect(html).toContain('<span class="text-slate-700">隨商家月結撥款</span>');
-    for (const text of ["由平台付款", "待處理", "待匯款"]) expect(html).not.toContain(text);
+    expect(html).toContain('<span class="text-slate-700">商家已自行收款</span>');
+    for (const text of ["隨商家月結撥款", "由平台付款", "待處理", "待匯款"]) expect(html).not.toContain(text);
+
+    mocks.payoutFindMany.mockResolvedValue([teacher, { ...teacher, id: "teacher-byo", monthKey: "2026-06" }]);
+    mocks.settlementFindMany.mockResolvedValue([{ monthKey: "2026-07" }]);
+    const mixed = renderToStaticMarkup(await MerchantCoursePayoutsPage());
+    const states = [...mixed.matchAll(/<span class="text-slate-700">([^<]*)<\/span>/gu)].map((match) => match[1]);
+    expect(states).toEqual(["隨商家月結撥款", "商家已自行收款"]);
   });
 
   it("says who pays each share, and never calls a teacher's or a merchant-paid share pending or paid (A22-06)", async () => {
@@ -140,6 +146,7 @@ describe("/billing/course-payouts", () => {
       { ...payout, id: "byo-student", payer: "merchant", finalAmountCents: 12_300 },
       { ...payout, id: "old-row", recipientRole: null, payer: null, finalAmountCents: 45_600 },
     ]);
+    mocks.settlementFindMany.mockResolvedValue([{ monthKey: "2026-07" }]);
     mocks.payoutAggregate.mockImplementation(async ({ where }: { where: { payer: string; status?: string } }) => ({ _sum: { finalAmountCents: where.payer === "merchant" ? 12_300 : null } }));
     const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
     expect(mocks.payoutAggregate).toHaveBeenCalledWith({ where: { vendorId: "vendor-current", recipientRole: "promoter", payer: "platform", status: "pending" }, _sum: { finalAmountCents: true } });

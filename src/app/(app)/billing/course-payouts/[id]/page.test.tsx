@@ -125,7 +125,8 @@ describe("/billing/course-payouts/[id]", () => {
     it("says it is before the payment fee and links to the month's settlement when the platform collected the month", async () => {
       const html = await renderTeacher();
       expect(mocks.settlementFindFirst).toHaveBeenCalledExactlyOnceWith({ where: { vendorId: "vendor-current", monthKey: "2026-07" }, select: { coursePromoterPayer: true } });
-      expect(html).toContain("隨商家月結撥款");
+      expect(html).toContain(">隨商家月結撥款</h2>");
+      expect(html).not.toContain("商家已自行收款");
       expect(html).toContain("這是講師分到的金額，還沒扣金流手續費。商家實際收到的撥款是整月銷售額扣掉金流手續費和學生分潤");
       expect(html).toContain('href="/billing/settlements#settlement-2026-07"');
       expect(html).toContain("2026-07 月結");
@@ -138,8 +139,8 @@ describe("/billing/course-payouts/[id]", () => {
       mocks.settlementFindFirst.mockResolvedValue({ coursePromoterPayer: "merchant" });
       const html = await renderTeacher();
       expect(html).toContain("這個月由商家自己收款，平台沒有撥款，也不會從撥款扣學生分潤。");
-      expect(html).toContain("隨商家月結撥款");
-      for (const text of ["由平台付款", "待處理", "待匯款"]) expect(html).not.toContain(text);
+      expect(html).toContain(">商家已自行收款</h2>");
+      for (const text of ["隨商家月結撥款", "由平台付款", "待處理", "待匯款"]) expect(html).not.toContain(text);
       expect(html).not.toContain("還沒扣金流手續費");
       expect(html).not.toContain("/billing/settlements");
     });

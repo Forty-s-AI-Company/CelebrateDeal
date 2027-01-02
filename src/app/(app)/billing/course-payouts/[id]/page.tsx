@@ -111,7 +111,7 @@ export default async function MerchantCoursePayoutDetailPage({ params }: { param
       <Card className="mb-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="font-semibold text-slate-950">{coursePayoutPayerLabel(payout.payer)}</h2>
+            <h2 className="font-semibold text-slate-950">{coursePayoutPayerLabel(payout.payer, monthMode === "platform")}</h2>
             <p className="mt-1 break-words text-sm text-slate-600">{payout.outcomeReference ?? payout.outcomeReason ?? ""}{payout.paidAt ? ` · ${formatDateTime(payout.paidAt)}` : ""}</p>
             {monthMode === "platform" ? (
               <p className="mt-1 text-sm text-slate-600">

@@ -40,6 +40,7 @@ export default async function MerchantCoursePayoutsPage() {
     where: { vendorId: vendor.id, monthKey: { in: teacherMonths }, coursePromoterPayer: "platform" },
     select: { monthKey: true },
   });
+  const platformMonths = new Set(platformCollected.map((settlement) => settlement.monthKey));
 
   return (
     <>
@@ -99,10 +100,10 @@ export default async function MerchantCoursePayoutsPage() {
                       {payout.payer === "platform" ? (
                         <>
                           <Badge tone={statusTone(payout.status)}>{statusLabel("finance", payout.status)}</Badge>
-                          <p className="mt-1 text-xs text-slate-500">{coursePayoutPayerLabel(payout.payer)}</p>
+                          <p className="mt-1 text-xs text-slate-500">{coursePayoutPayerLabel(payout.payer, platformMonths.has(payout.monthKey))}</p>
                         </>
                       ) : (
-                        <span className="text-slate-700">{coursePayoutPayerLabel(payout.payer)}</span>
+                        <span className="text-slate-700">{coursePayoutPayerLabel(payout.payer, platformMonths.has(payout.monthKey))}</span>
                       )}
                       {payout.outcomeReference ?? payout.outcomeReason ? <p className="mt-1 text-xs text-slate-600 [overflow-wrap:anywhere]">{payout.outcomeReference ?? payout.outcomeReason}</p> : null}
                     </td>
