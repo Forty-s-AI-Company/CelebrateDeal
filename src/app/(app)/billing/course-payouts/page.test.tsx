@@ -127,6 +127,13 @@ describe("/billing/course-payouts", () => {
     expect(html).toContain('查看帳目<span class="sr-only">：2026-07 課程推廣者 F</span>');
   });
 
+  it("keeps a teacher's row of a merchant-collected month on the merchant settlement, not waiting on the platform (A23)", async () => {
+    mocks.payoutFindMany.mockResolvedValue([teacher]);
+    const html = renderToStaticMarkup(await MerchantCoursePayoutsPage());
+    expect(html).toContain('<span class="text-slate-700">隨商家月結撥款</span>');
+    for (const text of ["由平台付款", "待處理", "待匯款"]) expect(html).not.toContain(text);
+  });
+
   it("says who pays each share, and never calls a teacher's or a merchant-paid share pending or paid (A22-06)", async () => {
     mocks.payoutFindMany.mockResolvedValue([
       { ...payout, id: "teacher", recipientRole: "content_owner", payer: "settlement", finalAmountCents: 90_000 },

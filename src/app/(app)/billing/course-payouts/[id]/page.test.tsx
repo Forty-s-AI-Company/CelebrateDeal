@@ -138,6 +138,8 @@ describe("/billing/course-payouts/[id]", () => {
       mocks.settlementFindFirst.mockResolvedValue({ coursePromoterPayer: "merchant" });
       const html = await renderTeacher();
       expect(html).toContain("這個月由商家自己收款，平台沒有撥款，也不會從撥款扣學生分潤。");
+      expect(html).toContain("隨商家月結撥款");
+      for (const text of ["由平台付款", "待處理", "待匯款"]) expect(html).not.toContain(text);
       expect(html).not.toContain("還沒扣金流手續費");
       expect(html).not.toContain("/billing/settlements");
     });
